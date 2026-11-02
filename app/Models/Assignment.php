@@ -37,6 +37,11 @@ class Assignment extends Model
         return $this->belongsTo(AssignmentPeriod::class);
     }
 
+    public function period(): BelongsTo
+    {
+        return $this->belongsTo(AssignmentPeriod::class, 'assignment_period_id');
+    }
+
     public function advisor(): BelongsTo
     {
         return $this->belongsTo(Advisor::class);

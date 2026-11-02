@@ -24,7 +24,8 @@ use Illuminate\Support\Str;
 class ImportService
 {
     public function __construct(
-        protected PaymentPromiseService $promiseService
+        protected PaymentPromiseService $promiseService,
+        protected LinkHistoricalInteractionsService $linkService
     ) {}
 
     /**
@@ -83,31 +84,50 @@ class ImportService
                 continue;
             }
 
-            $docNumber = $this->getValue($row, $headerMap, ['DOCUMENTO', 'DNI', 'RUC', 'NUM_DOC', 'CLIENTE_DOC']);
-            $fullName = $this->getValue($row, $headerMap, ['TITULAR', 'NOMBRE', 'CLIENTE', 'NOMBRES']);
-            $accountNumber = $this->getValue($row, $headerMap, ['CADENA', 'CUENTA', 'NUM_CUENTA', 'CODIGO_CUENTA', 'CODIGO']);
+            $docNumberRaw = $this->getValue($row, $headerMap, ['DOCUMENTO', 'DNI', 'RUC', 'NUM_DOC', 'CLIENTE_DOC']);
+            $fullName = $this->getValue($row, $headerMap, ['TITULAR', 'NOMBRE', 'CLIENTE', 'NOMBRES', 'RAZON_SOCIAL']);
+            $accountNumberRaw = $this->getValue($row, $headerMap, ['CADENA', 'CUENTA', 'NUM_CUENTA', 'CODIGO_CUENTA', 'CODIGO', 'ID_DEUDOR']);
             $totalDebtRaw = $this->getValue($row, $headerMap, ['DEUDA_TOTAL', 'TOTAL_DEUDA', 'DEUDA', 'SALDO_TOTAL', 'MONTO_DEUDA']);
-            $capitalRaw = $this->getValue($row, $headerMap, ['CAPITAL', 'SALDO_CAPITAL']);
-            $interestRaw = $this->getValue($row, $headerMap, ['INTERESES', 'INTERES']);
+            $capitalRaw = $this->getValue($row, $headerMap, ['CAPITAL', 'SALDO_CAPITAL', 'MONTO_CAPITAL']);
+            $interestRaw = $this->getValue($row, $headerMap, ['INTERESES', 'INTERES', 'SALDO_INTERES']);
+            $accumPaymentRaw = $this->getValue($row, $headerMap, ['ACUM_PAGO', 'PAGO_ACUMULADO', 'TOTAL_PAGADO', 'PAGOS']);
             $portfolioNameRaw = $this->getValue($row, $headerMap, ['ENTIDAD', 'CARTERA', 'BANCO']);
             $advisorNameRaw = $this->getValue($row, $headerMap, ['ASESOR', 'GESTOR', 'ASESOR_ASIGNADO']);
-            $phone = $this->getValue($row, $headerMap, ['TELEFONO', 'CELULAR', 'TEL_1']);
-            $altPhone = $this->getValue($row, $headerMap, ['TELEFONO2', 'TEL_2', 'CELULAR2']);
+            $phoneRaw = $this->getValue($row, $headerMap, ['CEL', 'TELEFONO', 'CELULAR', 'TEL_1']);
+            $altPhoneRaw = $this->getValue($row, $headerMap, ['CEL2', 'TELEFONO2', 'TEL_2', 'CELULAR2']);
+            $phone3Raw = $this->getValue($row, $headerMap, ['CEL3', 'TELEFONO3', 'TEL_3', 'CELULAR3']);
             $email = $this->getValue($row, $headerMap, ['EMAIL', 'CORREO']);
-            $department = $this->getValue($row, $headerMap, ['DEPARTAMENTO', 'CIUDAD', 'REGION']);
+            $department = $this->getValue($row, $headerMap, ['DPTO', 'DEPARTAMENTO', 'CIUDAD', 'REGION']);
+            $cosechaRaw = $this->getValue($row, $headerMap, ['COSECHA', 'AÑO_CASTIGO', 'ANO_CASTIGO', 'ANIO_CASTIGO', 'SEGMENTO']);
+            $paymentStatusRaw = $this->getValue($row, $headerMap, ['ESTADO_PAGO', 'SITUACION', 'ESTADO', 'STATUS']);
 
             // Validaciones por fila
-            if (empty($docNumber)) {
+            if (empty($docNumberRaw)) {
                 $this->addObservation($import->id, $rowNumber, 'DOCUMENTO', null, 'error', 'Documento de identidad obligatorio no encontrado');
                 $observedCount++;
                 continue;
             }
 
-            // Preservar ceros iniciales como string
-            $docNumber = str_pad(trim((string) $docNumber), 8, '0', STR_PAD_LEFT);
+            // Preservar ceros iniciales como string de texto sin castear a números
+            $cleanDoc = preg_replace('/[^0-9A-Za-z]/', '', trim((string) $docNumberRaw));
+            if (ctype_digit($cleanDoc) && strlen($cleanDoc) <= 8) {
+                $docNumber = str_pad($cleanDoc, 8, '0', STR_PAD_LEFT);
+            } else {
+                $docNumber = $cleanDoc;
+            }
+
+            $phone = $phoneRaw !== null ? trim((string) $phoneRaw) : null;
+            $altPhone = $altPhoneRaw !== null ? trim((string) $altPhoneRaw) : null;
+            if ($altPhone === null && $phone3Raw !== null) {
+                $altPhone = trim((string) $phone3Raw);
+            } elseif ($altPhone !== null && $phone3Raw !== null) {
+                $altPhone .= ' / ' . trim((string) $phone3Raw);
+            }
+
             $totalDebt = (float) str_replace([',', ' '], '', $totalDebtRaw ?? '0');
             $capital = (float) str_replace([',', ' '], '', $capitalRaw ?? '0');
             $interest = (float) str_replace([',', ' '], '', $interestRaw ?? '0');
+            $accumPayment = (float) str_replace([',', ' '], '', $accumPaymentRaw ?? '0');
             if ($capital === 0.0 && $totalDebt > 0) {
                 $capital = $totalDebt * 0.85;
                 $interest = $totalDebt * 0.15;
@@ -117,30 +137,33 @@ class ImportService
                 DB::transaction(function () use (
                     $docNumber,
                     $fullName,
-                    $accountNumber,
+                    $accountNumberRaw,
                     $totalDebt,
                     $capital,
                     $interest,
+                    $accumPayment,
                     $portfolioNameRaw,
                     $advisorNameRaw,
                     $phone,
                     $altPhone,
                     $email,
                     $department,
+                    $cosechaRaw,
+                    $paymentStatusRaw,
                     $period,
                     &$validCount,
                     &$observedCount,
                     $import,
                     $rowNumber
                 ) {
-                    // 1. Cliente
+                    // 1. Cliente (no duplicar clientes existentes, actualizar datos demográficos)
                     $client = Client::updateOrCreate(
                         ['document_number' => $docNumber],
                         [
                             'document_type' => strlen($docNumber) === 11 ? 'RUC' : 'DNI',
                             'full_name' => $fullName ? mb_strtoupper(trim($fullName)) : "CLIENTE {$docNumber}",
-                            'phone' => $phone ? trim($phone) : null,
-                            'alt_phone' => $altPhone ? trim($altPhone) : null,
+                            'phone' => $phone ?: null,
+                            'alt_phone' => $altPhone ?: null,
                             'email' => $email ? trim($email) : null,
                             'department' => $department ? mb_strtoupper(trim($department)) : null,
                         ]
@@ -148,9 +171,12 @@ class ImportService
 
                     // 2. Homologación de Cartera
                     $portfolio = $this->resolvePortfolio($portfolioNameRaw);
+                    if (! $portfolio && $portfolioNameRaw) {
+                        $this->addObservation($import->id, $rowNumber, 'ENTIDAD', $portfolioNameRaw, 'warning', "Cartera '{$portfolioNameRaw}' no homologada. Se utilizó cartera general.");
+                    }
 
-                    // 3. Cuenta de Deudor
-                    $accCode = $accountNumber ? trim($accountNumber) : "ACC-{$docNumber}";
+                    // 3. Cuenta de Deudor (un DNI puede poseer múltiples cuentas/cadenas independientes)
+                    $accCode = $accountNumberRaw !== null ? trim((string) $accountNumberRaw) : "ACC-{$docNumber}";
                     $account = ClientAccount::updateOrCreate(
                         [
                             'client_id' => $client->id,
@@ -161,25 +187,27 @@ class ImportService
                             'capital_amount' => $capital,
                             'interest_amount' => $interest,
                             'total_debt' => $totalDebt > 0 ? $totalDebt : ($capital + $interest),
+                            'accumulated_payment' => $accumPayment,
+                            'debt_age_bucket' => $cosechaRaw ? mb_strtoupper(trim((string) $cosechaRaw)) : null,
                             'currency' => 'PEN',
-                            'status' => 'activa',
+                            'status' => $paymentStatusRaw ? mb_strtolower(trim((string) $paymentStatusRaw)) : 'activa',
                         ]
                     );
 
-                    // 4. Homologación de Asesor
+                    // 4. Homologación de Asesor (NO inventar asesores si el archivo no incluye este dato)
                     $advisor = $this->resolveAdvisor($advisorNameRaw);
                     if (! $advisor && $advisorNameRaw) {
-                        $this->addObservation($import->id, $rowNumber, 'ASESOR', $advisorNameRaw, 'warning', "Asesor '{$advisorNameRaw}' no homologado. Asignado a asesor general.");
+                        $this->addObservation($import->id, $rowNumber, 'ASESOR', $advisorNameRaw, 'warning', "Asesor '{$advisorNameRaw}' no homologado. Asignación registrada sin asesor asignado.");
                     }
 
-                    // 5. Asignación en el periodo
+                    // 5. Asignación en el periodo (NO sobrescribe asignaciones de periodos anteriores)
                     Assignment::updateOrCreate(
                         [
                             'client_account_id' => $account->id,
                             'assignment_period_id' => $period->id,
                         ],
                         [
-                            'advisor_id' => $advisor?->id ?? 1,
+                            'advisor_id' => $advisor?->id, // NULL si no está especificado. No inventar IDs ficticios.
                             'assigned_at' => Carbon::now('America/Lima'),
                             'status' => 'vigente',
                         ]
@@ -192,6 +220,12 @@ class ImportService
                 $observedCount++;
             }
         }
+
+        // 6. Ejecutar vinculación automática e idempotente de gestiones históricas correspondientes
+        $this->linkService->linkUnlinkedInteractions(
+            periodCode: $periodCode,
+            portfolioCode: null
+        );
 
         $importStatus = ($observedCount === 0)
             ? FileImport::STATUS_COMPLETED

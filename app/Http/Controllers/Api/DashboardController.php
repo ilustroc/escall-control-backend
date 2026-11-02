@@ -307,6 +307,11 @@ class DashboardController extends Controller
             }
         }
 
+        // Indicadores de Integridad de Asignación y Vinculación
+        $unlinkedCount = (clone $interactionsQuery)->whereNull('client_id')->count();
+        $linkedCount = (clone $interactionsQuery)->whereNotNull('client_id')->count();
+        $isAssignmentDefinitive = ($totalAssignedCustomers > 0 && $unlinkedCount === 0);
+
         return response()->json([
             'data' => [
                 'totalAssignedCustomers' => $totalAssignedCustomers,
@@ -338,6 +343,14 @@ class DashboardController extends Controller
                 'hourlyEvolution' => $hourlyEvolution,
                 'dailyEvolution' => $dailyEvolution,
                 'portfolioComparison' => $portfolioComparison,
+                'metadata' => [
+                    'isAssignmentDefinitive' => $isAssignmentDefinitive,
+                    'unlinkedInteractionsCount' => $unlinkedCount,
+                    'linkedInteractionsCount' => $linkedCount,
+                    'preliminaryNotice' => $unlinkedCount > 0
+                        ? "Existen {$unlinkedCount} gestiones sin vincular a asignaciones. Cobertura calculada de forma preliminar sobre titulares identificados."
+                        : null,
+                ],
             ],
         ]);
     }
