@@ -17,7 +17,8 @@ class SyncGestionesCommand extends Command
                             {--start= : Fecha-hora inicial (YYYY-MM-DD HH:MM:SS)}
                             {--end= : Fecha-hora final (YYYY-MM-DD HH:MM:SS)}
                             {--trigger=scheduled : Desencadenante (scheduled, manual, retry)}
-                            {--simulate : Forzar modo simulación si no hay acceso a mysql_origen}';
+                            {--simulate : Forzar modo simulación si no hay acceso a mysql_origen}
+                            {--limit= : Límite máximo de registros a procesar}';
 
     /**
      * The console command description.
@@ -35,13 +36,14 @@ class SyncGestionesCommand extends Command
         $endOpt = $this->option('end');
         $trigger = $this->option('trigger') ?? 'scheduled';
         $simulate = (bool) $this->option('simulate');
+        $limit = $this->option('limit') ? (int) $this->option('limit') : null;
 
         $start = $startOpt ? Carbon::parse($startOpt, 'America/Lima') : null;
         $end = $endOpt ? Carbon::parse($endOpt, 'America/Lima') : null;
 
         $this->info("Iniciando sincronización de gestiones (Trigger: {$trigger}, Simulación: " . ($simulate ? 'SÍ' : 'NO') . ")...");
 
-        $syncRun = $service->syncWindow($start, $end, $trigger, $simulate);
+        $syncRun = $service->syncWindow($start, $end, $trigger, $simulate, $limit);
 
         if ($syncRun->status === 'success') {
             $this->info("Sincronización completada con éxito [ID: {$syncRun->id}]");

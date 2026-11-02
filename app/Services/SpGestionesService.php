@@ -40,7 +40,8 @@ class SpGestionesService
         ?Carbon $startTime = null,
         ?Carbon $endTime = null,
         string $trigger = 'scheduled',
-        bool $forceSimulation = false
+        bool $forceSimulation = false,
+        ?int $limit = null
     ): SyncRun {
         $now = Carbon::now('America/Lima');
         $cursor = SyncCursor::firstOrCreate(
@@ -86,6 +87,10 @@ class SpGestionesService
                     Log::warning('Conexión con mysql_origen no disponible o fallo en SP: ' . $e->getMessage());
                     throw $e;
                 }
+            }
+
+            if ($limit && count($rawRows) > $limit) {
+                $rawRows = array_slice($rawRows, -$limit);
             }
 
             $stats = $this->processRows($rawRows, $syncRun);
@@ -251,7 +256,10 @@ class SpGestionesService
             }
 
             // Resolver cliente opcionalmente
-            $client = Client::where('document_number', $documentNumber)->first();
+            $client = Client::firstOrCreate(
+                ['document_number' => $documentNumber],
+                ['full_name' => 'CLIENTE DNI ' . $documentNumber, 'phone' => $phone, 'status' => 'activo']
+            );
 
             $managedAt = null;
             try {
@@ -342,7 +350,23 @@ class SpGestionesService
             return $advisor;
         }
 
-        return null;
+        // 3. Auto-crear asesor si proviene del SP oficial
+        $advisorCode = 'ADV_' . strtoupper(substr(md5($clean), 0, 8));
+        $advisorEmail = strtolower(\Illuminate\Support\Str::slug($clean, '.')) . '@escall.pe';
+        $advisor = Advisor::create([
+            'code' => $advisorCode,
+            'name' => ucwords(mb_strtolower($clean)),
+            'normalized_name' => $clean,
+            'email' => $advisorEmail,
+            'active' => true,
+        ]);
+
+        AdvisorAlias::create([
+            'advisor_id' => $advisor->id,
+            'alias_raw' => $clean,
+        ]);
+
+        return $advisor;
     }
 
     /**
@@ -372,7 +396,20 @@ class SpGestionesService
             return $portfolio;
         }
 
-        return null;
+        // Auto-crear cartera si proviene del SP oficial
+        $portfolio = Portfolio::create([
+            'code' => $clean,
+            'name' => $clean,
+            'entity_id' => 1,
+            'active' => true,
+        ]);
+
+        PortfolioAlias::create([
+            'portfolio_id' => $portfolio->id,
+            'alias_raw' => $clean,
+        ]);
+
+        return $portfolio;
     }
 
     /**
@@ -394,6 +431,15 @@ class SpGestionesService
         $result = ContactResult::where('name', $clean)
             ->orWhere('code', $clean)
             ->first();
+
+        if (! $result) {
+            foreach (ContactResult::all() as $cr) {
+                if (str_contains($clean, $cr->name) || str_contains($cr->name, $clean)) {
+                    $result = $cr;
+                    break;
+                }
+            }
+        }
 
         if ($result) {
             ContactResultAlias::firstOrCreate(
