@@ -171,9 +171,12 @@ class SpGestionesService
 
             // Limpieza de fechas inválidas como '0000-00-00'
             $parsedCommitDate = null;
-            if ($commitDateRaw && ! in_array(trim($commitDateRaw), ['0000-00-00', '', 'NULL', 'null'], true)) {
+            if ($commitDateRaw && ! in_array(trim((string)$commitDateRaw), ['0000-00-00', '0000-00-00 00:00:00', '', 'NULL', 'null'], true)) {
                 try {
-                    $parsedCommitDate = Carbon::parse($commitDateRaw)->toDateString();
+                    $c = Carbon::parse($commitDateRaw);
+                    if ($c->year >= 2000 && $c->year <= 2100) {
+                        $parsedCommitDate = $c->toDateString();
+                    }
                 } catch (Exception) {
                     $parsedCommitDate = null;
                 }
@@ -255,11 +258,8 @@ class SpGestionesService
                 continue;
             }
 
-            // Resolver cliente opcionalmente
-            $client = Client::firstOrCreate(
-                ['document_number' => $documentNumber],
-                ['full_name' => 'CLIENTE DNI ' . $documentNumber, 'phone' => $phone, 'status' => 'activo']
-            );
+            // Resolver cliente si ya existe registrado por asignación previa (sin inventar titulares falsos)
+            $client = Client::where('document_number', $documentNumber)->first();
 
             $managedAt = null;
             try {
@@ -315,6 +315,131 @@ class SpGestionesService
             $staging->update(['status' => 'processed']);
             $stats['valid']++;
             $stats['inserted']++;
+        }
+
+        return $stats;
+    }
+
+    /**
+     * Reprocesa todos los registros observados en staging tras actualizar las reglas de homologación.
+     */
+    public function reprocessObserved(): array
+    {
+        $observed = StagingInteraction::where('status', 'observed')->get();
+        $stats = [
+            'total' => $observed->count(),
+            'processed' => 0,
+            'duplicate' => 0,
+            'still_observed' => 0,
+        ];
+
+        foreach ($observed as $staging) {
+            $fingerprint = $staging->source_fingerprint;
+
+            if (Interaction::where('source_fingerprint', $fingerprint)->exists()) {
+                $staging->update(['status' => 'duplicate']);
+                $stats['duplicate']++;
+                continue;
+            }
+
+            $advisor = $this->resolveAdvisor($staging->advisor_name_raw);
+            $portfolio = $this->resolvePortfolio($staging->portfolio_code_raw);
+            $contactResult = $this->resolveContactResult($staging->result_type_raw);
+            $documentNumber = $staging->document_number_raw ? trim((string) $staging->document_number_raw) : null;
+
+            $validationErrors = [];
+            if (! $advisor) {
+                $validationErrors[] = "Asesor no homologado: '{$staging->advisor_name_raw}'";
+            }
+            if (! $portfolio) {
+                $validationErrors[] = "Cartera no homologada: '{$staging->portfolio_code_raw}'";
+            }
+            if (! $contactResult) {
+                $validationErrors[] = "Tipificación no homologada: '{$staging->result_type_raw}'";
+            }
+            if (! $documentNumber) {
+                $validationErrors[] = 'Documento no proporcionado';
+            }
+
+            if (! empty($validationErrors)) {
+                $staging->update([
+                    'status' => 'observed',
+                    'validation_errors' => $validationErrors,
+                ]);
+                $stats['still_observed']++;
+                continue;
+            }
+
+            $client = Client::where('document_number', $documentNumber)->first();
+
+            $managedAt = null;
+            try {
+                $managedAt = Carbon::parse($staging->managed_at_raw, 'America/Lima');
+            } catch (Exception) {
+                $managedAt = Carbon::now('America/Lima');
+            }
+
+            $rawDate = $staging->commitment_date_raw;
+            $parsedCommitDate = null;
+            if ($rawDate && ! in_array(trim((string)$rawDate), ['0000-00-00', '0000-00-00 00:00:00', '', 'NULL', 'null'], true)) {
+                try {
+                    $c = Carbon::parse($rawDate);
+                    if ($c->year >= 2000 && $c->year <= 2100) {
+                        $parsedCommitDate = $c->toDateString();
+                    }
+                } catch (Exception) {
+                    $parsedCommitDate = null;
+                }
+            }
+            $parsedCommitAmount = $staging->commitment_amount_raw ? (float) $staging->commitment_amount_raw : null;
+
+            $interaction = Interaction::create([
+                'sync_run_id' => $staging->sync_run_id,
+                'source_fingerprint' => $fingerprint,
+                'managed_at' => $managedAt,
+                'client_id' => $client?->id,
+                'advisor_id' => $advisor->id,
+                'portfolio_id' => $portfolio->id,
+                'contact_result_id' => $contactResult->id,
+                'document_number' => $documentNumber,
+                'phone' => $staging->phone_raw,
+                'channel' => 'call',
+                'duration_seconds' => 0,
+                'observation' => $staging->observation_raw,
+                'contact_type_raw' => $staging->contact_type_raw,
+                'result_type_raw' => $staging->result_type_raw,
+                'commitment_date_raw' => $parsedCommitDate,
+                'commitment_amount_raw' => $parsedCommitAmount,
+                'advisor_name_raw' => $staging->advisor_name_raw,
+                'portfolio_code_raw' => $staging->portfolio_code_raw,
+                'source_system' => 'ESCALL.sp_gestiones',
+                'is_valid' => true,
+            ]);
+
+            if ($contactResult->id === ContactResult::PROMESA_DE_PAGO && $parsedCommitDate && $parsedCommitAmount > 0) {
+                PaymentPromise::updateOrCreate(
+                    ['interaction_id' => $interaction->id],
+                    [
+                        'client_id' => $client?->id,
+                        'advisor_id' => $advisor->id,
+                        'portfolio_id' => $portfolio->id,
+                        'promise_date' => $parsedCommitDate,
+                        'amount' => $parsedCommitAmount,
+                        'status' => $parsedCommitDate === Carbon::today('America/Lima')->toDateString()
+                            ? PaymentPromise::STATUS_VENCE_HOY
+                            : ($parsedCommitDate < Carbon::today('America/Lima')->toDateString()
+                                ? PaymentPromise::STATUS_VENCIDA
+                                : PaymentPromise::STATUS_PENDIENTE),
+                        'notes' => 'Derivada automáticamente de interacción ' . $interaction->id,
+                    ]
+                );
+            }
+
+            $staging->update([
+                'status' => 'processed',
+                'validation_errors' => null,
+            ]);
+            $stats['processed']++;
         }
 
         return $stats;
