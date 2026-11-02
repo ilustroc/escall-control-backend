@@ -1,9 +1,12 @@
 <?php
 
+use App\Http\Controllers\Api\AdvisorPerformanceController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CatalogController;
 use App\Http\Controllers\Api\ClientController;
+use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\InteractionController;
+use App\Http\Controllers\Api\PaymentPromiseController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -42,4 +45,13 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Gestiones operativas (alimentadas del CRM y homologadas)
     Route::get('/interactions', [InteractionController::class, 'index']);
+
+    // Dashboard KPIs y evolución
+    Route::get('/dashboard/kpis', [DashboardController::class, 'kpis']);
+
+    // Rendimiento de asesores
+    Route::get('/advisors/performance', [AdvisorPerformanceController::class, 'index']);
+
+    // Promesas de pago (derivadas de tipificación 4)
+    Route::get('/promises', [PaymentPromiseController::class, 'index']);
 });
