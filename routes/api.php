@@ -28,7 +28,7 @@ use Illuminate\Support\Facades\Route;
 
 // Rutas públicas de autenticación
 Route::prefix('auth')->group(function () {
-    Route::post('/login', [AuthController::class, 'login']);
+    Route::post('/login', [AuthController::class, 'login'])->name('login');
 });
 
 // Rutas protegidas mediante autenticación Sanctum

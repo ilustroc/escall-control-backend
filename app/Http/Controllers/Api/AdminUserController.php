@@ -28,8 +28,8 @@ class AdminUserController extends Controller
                 'id' => (string) $u->id,
                 'name' => $u->name,
                 'email' => $u->email,
-                'role' => $u->role?->slug ?? 'asesor',
-                'roleName' => $u->role?->name ?? 'Asesor',
+                'role' => $u->role?->name ?? 'asesor',
+                'roleName' => $u->role?->display_name ?? 'Asesor',
                 'roleId' => (string) ($u->role_id ?? ''),
                 'advisorId' => (string) ($u->advisor_id ?? ''),
                 'advisorName' => $u->advisor?->name ?? '',
@@ -39,11 +39,11 @@ class AdminUserController extends Controller
             ];
         });
 
-        $roles = Role::where('slug', '!=', 'gerencia')->get()->map(function (Role $r) {
+        $roles = Role::where('name', '!=', 'gerencia')->get()->map(function (Role $r) {
             return [
                 'id' => (string) $r->id,
-                'slug' => $r->slug,
-                'name' => $r->name,
+                'slug' => $r->name,
+                'name' => $r->display_name,
                 'description' => $r->description,
             ];
         });
@@ -99,7 +99,7 @@ class AdminUserController extends Controller
                 'id' => (string) $newUser->id,
                 'name' => $newUser->name,
                 'email' => $newUser->email,
-                'role' => $newUser->role?->slug ?? 'asesor',
+                'role' => $newUser->role?->name ?? 'asesor',
                 'active' => (bool) $newUser->active,
             ],
         ], Response::HTTP_CREATED);
@@ -158,7 +158,7 @@ class AdminUserController extends Controller
                 'id' => (string) $targetUser->id,
                 'name' => $targetUser->name,
                 'email' => $targetUser->email,
-                'role' => $targetUser->role?->slug ?? 'asesor',
+                'role' => $targetUser->role?->name ?? 'asesor',
                 'active' => (bool) $targetUser->active,
             ],
         ]);
