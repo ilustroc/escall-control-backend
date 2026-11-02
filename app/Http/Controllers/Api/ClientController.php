@@ -1,0 +1,224 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Assignment;
+use App\Models\AssignmentPeriod;
+use App\Models\Client;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+class ClientController extends Controller
+{
+    /**
+     * Lista clientes con filtros, paginación y aislamiento estricto por asesor.
+     */
+    public function index(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $isAdvisor = $user->isAdvisor();
+        $advisorId = $isAdvisor ? $user->advisor_id : $request->query('advisor_id');
+
+        $periodCode = $request->query('period', '202611');
+        $period = AssignmentPeriod::where('code', $periodCode)->first();
+        $periodId = $period?->id;
+
+        $query = Client::query();
+
+        // 1. Aislamiento por Asesor / Filtro de Asesor
+        if ($advisorId) {
+            $query->whereHas('accounts.assignments', function ($q) use ($advisorId, $periodId) {
+                $q->where('advisor_id', $advisorId);
+                if ($periodId) {
+                    $q->where('assignment_period_id', $periodId);
+                }
+            });
+        }
+
+        // 2. Filtro por Cartera
+        if ($portfolioId = $request->query('portfolio_id')) {
+            $query->whereHas('accounts', function ($q) use ($portfolioId) {
+                $q->where('portfolio_id', $portfolioId);
+            });
+        }
+
+        // 3. Búsqueda por DNI o Nombre
+        if ($search = $request->query('search')) {
+            $search = trim($search);
+            $query->where(function ($q) use ($search) {
+                $q->where('document_number', 'like', "%{$search}%")
+                  ->orWhere('full_name', 'like', "%{$search}%");
+            });
+        }
+
+        // 4. Filtro por Estado de Gestión (gestionado / sin_gestion)
+        $status = $request->query('status');
+        if ($status === 'sin_gestion' || $status === 'sin-gestion') {
+            $query->whereDoesntHave('interactions');
+        } elseif ($status === 'gestionado') {
+            $query->whereHas('interactions');
+        }
+
+        // Paginación
+        $perPage = min((int) $request->query('per_page', 15), 100);
+        $paginated = $query->with([
+            'accounts.portfolio',
+            'accounts.assignments' => function ($q) use ($periodId) {
+                if ($periodId) {
+                    $q->where('assignment_period_id', $periodId);
+                }
+                $q->with('advisor');
+            },
+        ])->paginate($perPage);
+
+        // Transformación para respuesta JSON
+        $data = $paginated->getCollection()->map(function (Client $client) {
+            $firstAccount = $client->accounts->first();
+            $assignment = $firstAccount?->assignments->first();
+            $assignedAdvisor = $assignment?->advisor;
+
+            $totalDebt = (float) $client->accounts->sum('total_debt');
+            $interactionsCount = $client->interactions()->count();
+
+            return [
+                'id' => (string) $client->id,
+                'documentType' => $client->document_type,
+                'documentNumber' => $client->document_number,
+                'fullName' => $client->full_name,
+                'phone' => $client->phone,
+                'altPhone' => $client->alt_phone,
+                'email' => $client->email,
+                'department' => $client->department,
+                'assignedAdvisorId' => $assignedAdvisor ? (string) $assignedAdvisor->id : null,
+                'assignedAdvisorName' => $assignedAdvisor?->name ?? 'Sin Asignar',
+                'portfolioId' => $firstAccount ? (string) $firstAccount->portfolio_id : null,
+                'portfolioName' => $firstAccount?->portfolio?->name ?? 'Sin Cartera',
+                'totalDebt' => $totalDebt,
+                'managementStatus' => $interactionsCount > 0 ? 'gestionado' : 'sin_gestion',
+                'interactionsCount' => $interactionsCount,
+                'accountsCount' => $client->accounts->count(),
+            ];
+        });
+
+        return response()->json([
+            'data' => $data,
+            'meta' => [
+                'current_page' => $paginated->currentPage(),
+                'per_page' => $paginated->perPage(),
+                'total' => $paginated->total(),
+                'last_page' => $paginated->lastPage(),
+            ],
+        ]);
+    }
+
+    /**
+     * Retorna la Ficha 360° de un cliente con verificación de autorización por rol.
+     */
+    public function show(Request $request, int|string $id): JsonResponse
+    {
+        $user = $request->user();
+
+        $client = Client::with([
+            'accounts.portfolio.entity',
+            'accounts.assignments.advisor',
+            'interactions.contactResult.group',
+            'interactions.advisor',
+            'paymentPromises',
+            'payments',
+        ])->find($id);
+
+        if (! $client) {
+            return response()->json([
+                'message' => 'Cliente no encontrado.',
+            ], Response::HTTP_NOT_FOUND);
+        }
+
+        // SEGURIDAD ESTRICTA: El asesor solo puede consultar clientes de su cartera
+        if ($user->isAdvisor()) {
+            $isAssigned = $client->accounts->some(function ($account) use ($user) {
+                return $account->assignments->some(function ($assignment) use ($user) {
+                    return (int) $assignment->advisor_id === (int) $user->advisor_id;
+                });
+            });
+
+            if (! $isAssigned) {
+                return response()->json([
+                    'message' => 'Acceso denegado: este cliente no pertenece a su cartera asignada.',
+                ], Response::HTTP_FORBIDDEN);
+            }
+        }
+
+        $firstAccount = $client->accounts->first();
+        $firstAssignment = $firstAccount?->assignments->first();
+
+        return response()->json([
+            'data' => [
+                'id' => (string) $client->id,
+                'documentType' => $client->document_type,
+                'documentNumber' => $client->document_number,
+                'fullName' => $client->full_name,
+                'phone' => $client->phone,
+                'altPhone' => $client->alt_phone,
+                'email' => $client->email,
+                'address' => $client->address,
+                'city' => $client->city,
+                'department' => $client->department,
+                'assignedAdvisorId' => $firstAssignment ? (string) $firstAssignment->advisor_id : null,
+                'assignedAdvisorName' => $firstAssignment?->advisor?->name ?? 'Sin Asignar',
+                'portfolioId' => $firstAccount ? (string) $firstAccount->portfolio_id : null,
+                'portfolioName' => $firstAccount?->portfolio?->name ?? 'Sin Cartera',
+                'totalDebt' => (float) $client->accounts->sum('total_debt'),
+                'accounts' => $client->accounts->map(function ($acc) {
+                    return [
+                        'id' => (string) $acc->id,
+                        'accountNumber' => $acc->account_number,
+                        'portfolioId' => (string) $acc->portfolio_id,
+                        'portfolioName' => $acc->portfolio?->name,
+                        'capitalDebt' => (float) $acc->capital_amount,
+                        'interestDebt' => (float) $acc->interest_amount,
+                        'totalDebt' => (float) $acc->total_debt,
+                        'accumulatedPayment' => (float) $acc->accumulated_payment,
+                        'daysPastDue' => $acc->debt_age_bucket ?? '180+ días',
+                        'status' => $acc->status,
+                    ];
+                }),
+                'interactions' => $client->interactions->sortByDesc('managed_at')->values()->map(function ($int) {
+                    return [
+                        'id' => (string) $int->id,
+                        'dateTime' => $int->managed_at?->toIso8601String(),
+                        'advisorId' => (string) $int->advisor_id,
+                        'advisorName' => $int->advisor?->name ?? $int->advisor_name_raw,
+                        'channel' => $int->channel,
+                        'contactType' => $int->contactResult?->group?->code ?? 'CD',
+                        'typification' => $int->contactResult?->name ?? $int->result_type_raw,
+                        'notes' => $int->observation ?? '',
+                        'durationSeconds' => $int->duration_seconds,
+                    ];
+                }),
+                'promises' => $client->paymentPromises->sortByDesc('promise_date')->values()->map(function ($pdp) {
+                    return [
+                        'id' => (string) $pdp->id,
+                        'promiseDate' => $pdp->promise_date?->toDateString(),
+                        'amount' => (float) $pdp->amount,
+                        'status' => $pdp->status,
+                        'notes' => $pdp->notes,
+                        'fulfilledAt' => $pdp->fulfilled_at?->toIso8601String(),
+                        'fulfilledAmount' => $pdp->fulfilled_amount ? (float) $pdp->fulfilled_amount : null,
+                    ];
+                }),
+                'payments' => $client->payments->sortByDesc('payment_date')->values()->map(function ($pay) {
+                    return [
+                        'id' => (string) $pay->id,
+                        'paymentDate' => $pay->payment_date?->toDateString(),
+                        'amount' => (float) $pay->amount,
+                        'operationNumber' => $pay->operation_number,
+                        'channel' => $pay->channel,
+                        'reconciled' => (bool) $pay->reconciled,
+                    ];
+                }),
+            ],
+        ]);
+    }
+}
