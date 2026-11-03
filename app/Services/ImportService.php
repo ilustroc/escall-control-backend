@@ -99,7 +99,34 @@ class ImportService
             $email = $this->getValue($row, $headerMap, ['EMAIL', 'CORREO']);
             $department = $this->getValue($row, $headerMap, ['DPTO', 'DEPARTAMENTO', 'CIUDAD', 'REGION']);
             $cosechaRaw = $this->getValue($row, $headerMap, ['COSECHA', 'AÑO_CASTIGO', 'ANO_CASTIGO', 'ANIO_CASTIGO', 'SEGMENTO']);
-            $paymentStatusRaw = $this->getValue($row, $headerMap, ['ESTADO_PAGO', 'SITUACION', 'ESTADO', 'STATUS']);
+            $estadoRaw = $this->getValue($row, $headerMap, ['ESTADO', 'ESTADO_CUENTA', 'STATUS', 'ESTADO_ASIGNACION']);
+            $estadoPagoRaw = $this->getValue($row, $headerMap, ['ESTADO_PAGO', 'SITUACION_PAGO', 'SITUACION', 'SITUACION_CREDITO']);
+
+            // Reconocimiento no ambiguo de ESTADO vs ESTADO_PAGO sin perder información
+            $accountStatus = 'activa';
+            $paymentStatus = null;
+            $assignmentStatus = 'vigente';
+
+            if ($estadoRaw !== null && $estadoPagoRaw !== null) {
+                $accountStatus = mb_strtolower(trim((string) $estadoRaw));
+                $paymentStatus = mb_strtoupper(trim((string) $estadoPagoRaw));
+            } elseif ($estadoPagoRaw !== null) {
+                $paymentStatus = mb_strtoupper(trim((string) $estadoPagoRaw));
+                $accountStatus = 'activa';
+            } elseif ($estadoRaw !== null) {
+                $trimmedEstado = mb_strtolower(trim((string) $estadoRaw));
+                if (in_array($trimmedEstado, ['pendiente', 'pagado', 'cancelado', 'convenio', 'sin_pago', 'sin pago', 'al dia', 'al_dia', 'parcial', 'judicial'])) {
+                    $paymentStatus = mb_strtoupper(trim((string) $estadoRaw));
+                    $accountStatus = 'activa';
+                } else {
+                    $accountStatus = $trimmedEstado;
+                    $paymentStatus = null;
+                }
+            }
+
+            if ($accountStatus && in_array(mb_strtolower($accountStatus), ['retirado', 'retirada', 'inactivo', 'inactiva', 'baja', 'finalizado'])) {
+                $assignmentStatus = 'inactiva';
+            }
 
             // Validaciones por fila
             if (empty($docNumberRaw)) {
@@ -149,7 +176,9 @@ class ImportService
                     $email,
                     $department,
                     $cosechaRaw,
-                    $paymentStatusRaw,
+                    $accountStatus,
+                    $paymentStatus,
+                    $assignmentStatus,
                     $period,
                     &$validCount,
                     &$observedCount,
@@ -166,6 +195,7 @@ class ImportService
                             'alt_phone' => $altPhone ?: null,
                             'email' => $email ? trim($email) : null,
                             'department' => $department ? mb_strtoupper(trim($department)) : null,
+                            'is_demo' => false,
                         ]
                     );
 
@@ -190,7 +220,9 @@ class ImportService
                             'accumulated_payment' => $accumPayment,
                             'debt_age_bucket' => $cosechaRaw ? mb_strtoupper(trim((string) $cosechaRaw)) : null,
                             'currency' => 'PEN',
-                            'status' => $paymentStatusRaw ? mb_strtolower(trim((string) $paymentStatusRaw)) : 'activa',
+                            'status' => $accountStatus ?: 'activa',
+                            'payment_status' => $paymentStatus,
+                            'is_demo' => false,
                         ]
                     );
 
@@ -209,7 +241,8 @@ class ImportService
                         [
                             'advisor_id' => $advisor?->id, // NULL si no está especificado. No inventar IDs ficticios.
                             'assigned_at' => Carbon::now('America/Lima'),
-                            'status' => 'vigente',
+                            'status' => $assignmentStatus ?: 'vigente',
+                            'is_demo' => false,
                         ]
                     );
 

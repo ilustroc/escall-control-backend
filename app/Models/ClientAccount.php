@@ -24,6 +24,8 @@ class ClientAccount extends Model
         'currency',
         'debt_age_bucket',
         'status',
+        'payment_status',
+        'is_demo',
     ];
 
     protected function casts(): array

@@ -25,7 +25,8 @@ class AlertService
         // 1. Promesas que vencen hoy
         $advisors = Advisor::where('active', true)->get();
         foreach ($advisors as $advisor) {
-            $pdpTodayCount = PaymentPromise::where('advisor_id', $advisor->id)
+            $pdpTodayCount = PaymentPromise::where('is_demo', false)
+                ->where('advisor_id', $advisor->id)
                 ->where('status', PaymentPromise::STATUS_VENCE_HOY)
                 ->count();
 
@@ -43,16 +44,19 @@ class AlertService
                         'count' => $pdpTodayCount,
                         'target_route' => '/promises?tab=vence_hoy',
                         'is_acknowledged' => false,
+                        'is_demo' => false,
                     ]
                 );
             }
 
             // 2. Clientes sin gestión
-            $assignedCustIds = Client::whereHas('accounts.assignments', function ($q) use ($advisor) {
-                $q->where('advisor_id', $advisor->id);
-            })->pluck('id')->toArray();
+            $assignedCustIds = Client::where('is_demo', false)
+                ->whereHas('accounts.assignments', function ($q) use ($advisor) {
+                    $q->where('advisor_id', $advisor->id)->where('is_demo', false);
+                })->pluck('id')->toArray();
 
-            $managedCustIds = Interaction::where('advisor_id', $advisor->id)
+            $managedCustIds = Interaction::where('is_demo', false)
+                ->where('advisor_id', $advisor->id)
                 ->where('is_valid', true)
                 ->pluck('client_id')
                 ->unique()

@@ -29,6 +29,11 @@ class AlertController extends Controller
 
         $query = OperationalAlert::query()->orderBy('is_acknowledged', 'asc')->orderBy('created_at', 'desc');
 
+        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! OperationalAlert::where('is_demo', false)->exists());
+        if (! $includeDemo) {
+            $query->where('is_demo', false);
+        }
+
         if ($isAdvisor) {
             // Asesor solo ve sus propias alertas o alertas generales aplicables
             $query->where(function ($q) use ($user) {

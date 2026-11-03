@@ -32,6 +32,7 @@ class Payment extends Model
         'advisor_name_raw',
         'reconciliation_status',
         'reconciled',
+        'is_demo',
     ];
 
     protected function casts(): array

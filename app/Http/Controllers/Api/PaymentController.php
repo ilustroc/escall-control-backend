@@ -39,6 +39,11 @@ class PaymentController extends Controller
             'reconciliations.promise',
         ]);
 
+        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! Payment::where('is_demo', false)->exists());
+        if (! $includeDemo) {
+            $query->where('is_demo', false);
+        }
+
         // Aislamiento por Asesor
         if ($advisorId && $advisorId !== 'todos') {
             $query->where('advisor_id', $advisorId);

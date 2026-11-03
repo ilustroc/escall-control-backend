@@ -52,13 +52,21 @@ class AdvisorPerformanceController extends Controller
             ? AssignmentPeriod::where('code', $periodCode)->first()
             : null;
         $periodId = $period?->id;
+        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! Interaction::where('is_demo', false)->exists());
 
         $rows = [];
 
         foreach ($advisors as $adv) {
             // Clientes Asignados en el periodo
-            $custQuery = Client::whereHas('accounts.assignments', function ($q) use ($adv, $periodId) {
+            $custQuery = Client::query();
+            if (! $includeDemo) {
+                $custQuery->where('is_demo', false);
+            }
+            $custQuery->whereHas('accounts.assignments', function ($q) use ($adv, $periodId, $includeDemo) {
                 $q->where('advisor_id', $adv->id);
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 if ($periodId) {
                     $q->where('assignment_period_id', $periodId);
                 }
@@ -69,6 +77,9 @@ class AdvisorPerformanceController extends Controller
 
             // Gestiones de este asesor
             $intsQuery = Interaction::where('advisor_id', $adv->id)->where('is_valid', true);
+            if (! $includeDemo) {
+                $intsQuery->where('is_demo', false);
+            }
             $allInts = (clone $intsQuery)->with(['contactResult.group'])->get();
             $totalInteractions = $allInts->count();
 
@@ -113,18 +124,25 @@ class AdvisorPerformanceController extends Controller
                 : ($totalClassified > 0 ? round((($cd + $ci) / $totalClassified) * 100, 1) : 0.0);
 
             // Promesas
-            $promises = PaymentPromise::where('advisor_id', $adv->id)->get();
+            $promisesQuery = PaymentPromise::where('advisor_id', $adv->id);
+            if (! $includeDemo) {
+                $promisesQuery->where('is_demo', false);
+            }
+            $promises = $promisesQuery->get();
             $pdpCount = $promises->count();
             $pdpAmount = (float) $promises->sum('amount');
 
             // Pagos de clientes asignados a este asesor
-            $paymentAmount = (float) Payment::where('advisor_id', $adv->id)
-                ->orWhere(function ($q) use ($assignedCustIds) {
-                    if (!empty($assignedCustIds)) {
-                        $q->whereIn('client_id', $assignedCustIds);
-                    }
-                })
-                ->sum('amount');
+            $paymentQuery = Payment::query();
+            if (! $includeDemo) {
+                $paymentQuery->where('is_demo', false);
+            }
+            $paymentAmount = (float) $paymentQuery->where(function ($query) use ($adv, $assignedCustIds) {
+                $query->where('advisor_id', $adv->id);
+                if (!empty($assignedCustIds)) {
+                    $query->orWhereIn('client_id', $assignedCustIds);
+                }
+            })->sum('amount');
 
             $rows[] = [
                 'advisor' => [

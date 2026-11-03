@@ -28,6 +28,7 @@ class OperationalAlert extends Model
         'acknowledged_at',
         'advisor_id',
         'portfolio_id',
+        'is_demo',
     ];
 
     protected function casts(): array

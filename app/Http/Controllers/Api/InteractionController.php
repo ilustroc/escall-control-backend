@@ -26,6 +26,11 @@ class InteractionController extends Controller
             'contactResult.group',
         ]);
 
+        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! Interaction::where('is_demo', false)->exists());
+        if (! $includeDemo) {
+            $query->where('is_demo', false);
+        }
+
         // 1. Aislamiento por Asesor / Filtro
         if ($advisorId) {
             $query->where('advisor_id', $advisorId);

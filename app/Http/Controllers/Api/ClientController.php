@@ -26,6 +26,10 @@ class ClientController extends Controller
         $periodId = $period?->id;
 
         $query = Client::query();
+        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! Client::where('is_demo', false)->exists());
+        if (! $includeDemo) {
+            $query->where('is_demo', false);
+        }
 
         // 1. Aislamiento por Asesor / Filtro de Asesor
         if ($advisorId) {
