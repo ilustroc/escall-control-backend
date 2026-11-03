@@ -19,7 +19,8 @@ class ClientController extends Controller
     {
         $user = $request->user();
         $isAdvisor = $user->isAdvisor();
-        $advisorId = $isAdvisor ? $user->advisor_id : $request->query('advisor_id');
+        // Los asesores no tienen cartera fija; solo filtrar por advisor_id si se especifica explícitamente en la consulta
+        $advisorId = $isAdvisor ? null : $request->query('advisor_id');
 
         $periodCode = $request->query('period', '202611');
         $period = AssignmentPeriod::where('code', $periodCode)->first();
@@ -32,7 +33,18 @@ class ClientController extends Controller
         }
 
         // 1. Aislamiento por Asesor / Filtro de Asesor
-        if ($advisorId) {
+        if ($isAdvisor) {
+            // Si el asesor tiene asignaciones explícitas, acotar a ellas; si la cartera no tiene asesores asignados, no bloquear
+            $hasAssigned = Assignment::where('advisor_id', $user->advisor_id)->exists();
+            if ($hasAssigned) {
+                $query->whereHas('accounts.assignments', function ($q) use ($user, $periodId) {
+                    $q->where('advisor_id', $user->advisor_id);
+                    if ($periodId) {
+                        $q->where('assignment_period_id', $periodId);
+                    }
+                });
+            }
+        } elseif ($advisorId = $request->query('advisor_id')) {
             $query->whereHas('accounts.assignments', function ($q) use ($advisorId, $periodId) {
                 $q->where('advisor_id', $advisorId);
                 if ($periodId) {
@@ -139,18 +151,22 @@ class ClientController extends Controller
             ], Response::HTTP_NOT_FOUND);
         }
 
-        // SEGURIDAD ESTRICTA: El asesor solo puede consultar clientes de su cartera
+        // Si el asesor tiene clientes asignados formalmente, restringir a ellos.
+        // Si no tiene asignaciones asignadas (ej. cartera general donde advisor_id es null), permitir acceso.
         if ($user->isAdvisor()) {
-            $isAssigned = $client->accounts->some(function ($account) use ($user) {
-                return $account->assignments->some(function ($assignment) use ($user) {
-                    return (int) $assignment->advisor_id === (int) $user->advisor_id;
+            $hasAssignedClients = Assignment::where('advisor_id', $user->advisor_id)->exists();
+            if ($hasAssignedClients) {
+                $isAssigned = $client->accounts->some(function ($account) use ($user) {
+                    return $account->assignments->some(function ($assignment) use ($user) {
+                        return (int) $assignment->advisor_id === (int) $user->advisor_id;
+                    });
                 });
-            });
 
-            if (! $isAssigned) {
-                return response()->json([
-                    'message' => 'Acceso denegado: este cliente no pertenece a su cartera asignada.',
-                ], Response::HTTP_FORBIDDEN);
+                if (! $isAssigned) {
+                    return response()->json([
+                        'message' => 'Acceso denegado: este cliente no pertenece a su cartera asignada.',
+                    ], Response::HTTP_FORBIDDEN);
+                }
             }
         }
 
