@@ -19,6 +19,8 @@ class Portfolio extends Model
         'code',
         'name',
         'description',
+        'type',
+        'internal_portfolio_id',
         'active',
     ];
 
@@ -27,6 +29,26 @@ class Portfolio extends Model
         return [
             'active' => 'boolean',
         ];
+    }
+
+    public function internalPortfolio(): BelongsTo
+    {
+        return $this->belongsTo(Portfolio::class, 'internal_portfolio_id');
+    }
+
+    public function crmSourcePortfolios(): HasMany
+    {
+        return $this->hasMany(Portfolio::class, 'internal_portfolio_id');
+    }
+
+    public function scopeInternal($query)
+    {
+        return $query->where('type', 'internal');
+    }
+
+    public function scopeCrmSource($query)
+    {
+        return $query->where('type', 'crm_source');
     }
 
     public function entity(): BelongsTo

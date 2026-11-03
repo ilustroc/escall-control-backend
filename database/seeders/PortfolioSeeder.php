@@ -25,9 +25,11 @@ class PortfolioSeeder extends Seeder
         }
 
         $portfolios = [
-            ['id' => 1, 'entity_id' => 1, 'code' => 'CARTERA_A', 'name' => 'CARTERA A', 'description' => 'Consumo Castigo'],
-            ['id' => 2, 'entity_id' => 2, 'code' => 'CARTERA_B', 'name' => 'CARTERA B', 'description' => 'Tarjetas de Crédito'],
-            ['id' => 3, 'entity_id' => 3, 'code' => 'CARTERA_C', 'name' => 'CARTERA C', 'description' => 'Préstamos Personales'],
+            ['id' => 1, 'entity_id' => 1, 'code' => 'CARTERA_A', 'name' => 'CARTERA A', 'type' => 'internal', 'description' => 'Consumo Castigo'],
+            ['id' => 2, 'entity_id' => 2, 'code' => 'CARTERA_B', 'name' => 'CARTERA B', 'type' => 'internal', 'description' => 'Tarjetas de Crédito'],
+            ['id' => 3, 'entity_id' => 3, 'code' => 'CARTERA_C', 'name' => 'CARTERA C', 'type' => 'internal', 'description' => 'Préstamos Personales'],
+            ['id' => 8, 'entity_id' => 1, 'code' => 'TEC_CENTER', 'name' => 'TEC CENTER', 'type' => 'internal', 'description' => 'Cartera comercial operativa TEC CENTER'],
+            ['id' => 9, 'entity_id' => 1, 'code' => 'KP_INVEST', 'name' => 'KP INVEST', 'type' => 'internal', 'description' => 'Cartera comercial operativa KP INVEST'],
         ];
 
         foreach ($portfolios as $p) {

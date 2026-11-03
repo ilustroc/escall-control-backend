@@ -35,6 +35,7 @@ class ImportService
         UploadedFile|string $fileOrContent,
         string $fileName,
         string $periodCode,
+        Portfolio|int|string|null $portfolioInput = null,
         ?User $user = null
     ): FileImport {
         $rows = $this->parseFileContent($fileOrContent);
@@ -48,6 +49,9 @@ class ImportService
                 'is_active' => true,
             ]
         );
+
+        // Cartera comercial u operativa seleccionada externamente (ej. TEC CENTER o KP INVEST)
+        $portfolio = $this->resolveInternalPortfolio($portfolioInput);
 
         $fileHash = is_string($fileOrContent) ? hash('sha256', $fileOrContent) : hash_file('sha256', $fileOrContent->getRealPath());
 
@@ -84,58 +88,40 @@ class ImportService
                 continue;
             }
 
-            $docNumberRaw = $this->getValue($row, $headerMap, ['DOCUMENTO', 'DNI', 'RUC', 'NUM_DOC', 'CLIENTE_DOC']);
-            $fullName = $this->getValue($row, $headerMap, ['TITULAR', 'NOMBRE', 'CLIENTE', 'NOMBRES', 'RAZON_SOCIAL']);
-            $accountNumberRaw = $this->getValue($row, $headerMap, ['CADENA', 'CUENTA', 'NUM_CUENTA', 'CODIGO_CUENTA', 'CODIGO', 'ID_DEUDOR']);
-            $totalDebtRaw = $this->getValue($row, $headerMap, ['DEUDA_TOTAL', 'TOTAL_DEUDA', 'DEUDA', 'SALDO_TOTAL', 'MONTO_DEUDA']);
-            $capitalRaw = $this->getValue($row, $headerMap, ['CAPITAL', 'SALDO_CAPITAL', 'MONTO_CAPITAL']);
-            $interestRaw = $this->getValue($row, $headerMap, ['INTERESES', 'INTERES', 'SALDO_INTERES']);
-            $accumPaymentRaw = $this->getValue($row, $headerMap, ['ACUM_PAGO', 'PAGO_ACUMULADO', 'TOTAL_PAGADO', 'PAGOS']);
-            $portfolioNameRaw = $this->getValue($row, $headerMap, ['ENTIDAD', 'CARTERA', 'BANCO']);
-            $advisorNameRaw = $this->getValue($row, $headerMap, ['ASESOR', 'GESTOR', 'ASESOR_ASIGNADO']);
-            $phoneRaw = $this->getValue($row, $headerMap, ['CEL', 'TELEFONO', 'CELULAR', 'TEL_1']);
-            $altPhoneRaw = $this->getValue($row, $headerMap, ['CEL2', 'TELEFONO2', 'TEL_2', 'CELULAR2']);
-            $phone3Raw = $this->getValue($row, $headerMap, ['CEL3', 'TELEFONO3', 'TEL_3', 'CELULAR3']);
-            $email = $this->getValue($row, $headerMap, ['EMAIL', 'CORREO']);
+            // Las 24 columnas oficiales de asignación
+            $accountNumberRaw = $this->getValue($row, $headerMap, ['CADENA', 'CUENTA', 'NUM_CUENTA', 'CODIGO_CUENTA']);
+            $docNumberRaw = $this->getValue($row, $headerMap, ['DOCUMENTO', 'DNI', 'NUM_DOC']);
+            $fullName = $this->getValue($row, $headerMap, ['TITULAR', 'NOMBRE', 'CLIENTE']);
+            $anoCastigo = $this->getValue($row, $headerMap, ['AÑO_CASTIGO', 'ANO_CASTIGO', 'ANIO_CASTIGO']);
             $department = $this->getValue($row, $headerMap, ['DPTO', 'DEPARTAMENTO', 'CIUDAD', 'REGION']);
-            $cosechaRaw = $this->getValue($row, $headerMap, ['COSECHA', 'AÑO_CASTIGO', 'ANO_CASTIGO', 'ANIO_CASTIGO', 'SEGMENTO']);
-            $estadoRaw = $this->getValue($row, $headerMap, ['ESTADO', 'ESTADO_CUENTA', 'STATUS', 'ESTADO_ASIGNACION']);
-            $estadoPagoRaw = $this->getValue($row, $headerMap, ['ESTADO_PAGO', 'SITUACION_PAGO', 'SITUACION', 'SITUACION_CREDITO']);
+            $edad = $this->getValue($row, $headerMap, ['EDAD']);
+            $sexo = $this->getValue($row, $headerMap, ['SEXO']);
+            $estadoCivil = $this->getValue($row, $headerMap, ['ESTADO_CIVIL']);
+            $segmento = $this->getValue($row, $headerMap, ['SEGMENTO']);
+            $mc = $this->getValue($row, $headerMap, ['MC']);
+            $situacion = $this->getValue($row, $headerMap, ['SITUACION']);
+            $mejorReaccion = $this->getValue($row, $headerMap, ['MEJOR_REACCION']);
+            $phoneRaw = $this->getValue($row, $headerMap, ['CEL', 'TELEFONO', 'CELULAR']); // Opcional
+            $ultimaGestion = $this->getValue($row, $headerMap, ['ULTIMA_GESTION']);
+            $altPhoneRaw = $this->getValue($row, $headerMap, ['CEL2', 'TELEFONO2']); // Opcional
+            $mejorGestion = $this->getValue($row, $headerMap, ['MEJOR_GESTION']);
+            $phone3Raw = $this->getValue($row, $headerMap, ['CEL3', 'TELEFONO3']); // Opcional
+            $entidadRaw = $this->getValue($row, $headerMap, ['ENTIDAD', 'BANCO', 'FINANCIERA']); // Entidad financiera
+            $cosechaRaw = $this->getValue($row, $headerMap, ['COSECHA']);
+            $capitalRaw = $this->getValue($row, $headerMap, ['CAPITAL', 'SALDO_CAPITAL']);
+            $interestRaw = $this->getValue($row, $headerMap, ['INTERESES', 'INTERES']);
+            $totalDebtRaw = $this->getValue($row, $headerMap, ['DEUDA_TOTAL', 'TOTAL_DEUDA', 'DEUDA']);
+            $accumPaymentRaw = $this->getValue($row, $headerMap, ['ACUM_PAGO', 'PAGO_ACUMULADO']);
+            $estadoPagoRaw = $this->getValue($row, $headerMap, ['ESTADO_PAGO', 'ESTADO', 'SITUACION_PAGO']);
 
-            // Reconocimiento no ambiguo de ESTADO vs ESTADO_PAGO sin perder información
-            $accountStatus = 'activa';
-            $paymentStatus = null;
-            $assignmentStatus = 'vigente';
-
-            if ($estadoRaw !== null && $estadoPagoRaw !== null) {
-                $accountStatus = mb_strtolower(trim((string) $estadoRaw));
-                $paymentStatus = mb_strtoupper(trim((string) $estadoPagoRaw));
-            } elseif ($estadoPagoRaw !== null) {
-                $paymentStatus = mb_strtoupper(trim((string) $estadoPagoRaw));
-                $accountStatus = 'activa';
-            } elseif ($estadoRaw !== null) {
-                $trimmedEstado = mb_strtolower(trim((string) $estadoRaw));
-                if (in_array($trimmedEstado, ['pendiente', 'pagado', 'cancelado', 'convenio', 'sin_pago', 'sin pago', 'al dia', 'al_dia', 'parcial', 'judicial'])) {
-                    $paymentStatus = mb_strtoupper(trim((string) $estadoRaw));
-                    $accountStatus = 'activa';
-                } else {
-                    $accountStatus = $trimmedEstado;
-                    $paymentStatus = null;
-                }
-            }
-
-            if ($accountStatus && in_array(mb_strtolower($accountStatus), ['retirado', 'retirada', 'inactivo', 'inactiva', 'baja', 'finalizado'])) {
-                $assignmentStatus = 'inactiva';
-            }
-
-            // Validaciones por fila
+            // Validación de obligatoriedad según formato oficial
             if (empty($docNumberRaw)) {
                 $this->addObservation($import->id, $rowNumber, 'DOCUMENTO', null, 'error', 'Documento de identidad obligatorio no encontrado');
                 $observedCount++;
                 continue;
             }
 
-            // Preservar ceros iniciales como string de texto sin castear a números
+            // Preservar ceros iniciales como texto (DNI 8 dígitos)
             $cleanDoc = preg_replace('/[^0-9A-Za-z]/', '', trim((string) $docNumberRaw));
             if (ctype_digit($cleanDoc) && strlen($cleanDoc) <= 8) {
                 $docNumber = str_pad($cleanDoc, 8, '0', STR_PAD_LEFT);
@@ -143,11 +129,12 @@ class ImportService
                 $docNumber = $cleanDoc;
             }
 
-            $phone = $phoneRaw !== null ? trim((string) $phoneRaw) : null;
-            $altPhone = $altPhoneRaw !== null ? trim((string) $altPhoneRaw) : null;
-            if ($altPhone === null && $phone3Raw !== null) {
+            // Teléfonos como texto opcionales
+            $phone = $phoneRaw !== null && trim((string) $phoneRaw) !== '' ? trim((string) $phoneRaw) : null;
+            $altPhone = $altPhoneRaw !== null && trim((string) $altPhoneRaw) !== '' ? trim((string) $altPhoneRaw) : null;
+            if ($altPhone === null && $phone3Raw !== null && trim((string) $phone3Raw) !== '') {
                 $altPhone = trim((string) $phone3Raw);
-            } elseif ($altPhone !== null && $phone3Raw !== null) {
+            } elseif ($altPhone !== null && $phone3Raw !== null && trim((string) $phone3Raw) !== '') {
                 $altPhone .= ' / ' . trim((string) $phone3Raw);
             }
 
@@ -160,6 +147,12 @@ class ImportService
                 $interest = $totalDebt * 0.15;
             }
 
+            // Situación / Estado de pago
+            $paymentStatus = $estadoPagoRaw ? mb_strtoupper(trim((string) $estadoPagoRaw)) : ($situacion ? mb_strtoupper(trim((string) $situacion)) : null);
+
+            // Entidad financiera asociada a la deuda (NO es la cartera comercial)
+            $financialEntity = $entidadRaw ? $this->resolveEntity($entidadRaw) : null;
+
             try {
                 DB::transaction(function () use (
                     $docNumber,
@@ -169,79 +162,71 @@ class ImportService
                     $capital,
                     $interest,
                     $accumPayment,
-                    $portfolioNameRaw,
-                    $advisorNameRaw,
+                    $portfolio,
+                    $financialEntity,
+                    $entidadRaw,
                     $phone,
                     $altPhone,
-                    $email,
                     $department,
                     $cosechaRaw,
-                    $accountStatus,
+                    $anoCastigo,
+                    $segmento,
                     $paymentStatus,
-                    $assignmentStatus,
                     $period,
                     &$validCount,
                     &$observedCount,
                     $import,
                     $rowNumber
                 ) {
-                    // 1. Cliente (no duplicar clientes existentes, actualizar datos demográficos)
+                    // 1. Cliente: identificado por DOCUMENTO. No inventar dirección ni emails ni crear usuarios.
                     $client = Client::updateOrCreate(
                         ['document_number' => $docNumber],
                         [
                             'document_type' => strlen($docNumber) === 11 ? 'RUC' : 'DNI',
                             'full_name' => $fullName ? mb_strtoupper(trim($fullName)) : "CLIENTE {$docNumber}",
-                            'phone' => $phone ?: null,
-                            'alt_phone' => $altPhone ?: null,
-                            'email' => $email ? trim($email) : null,
+                            'phone' => $phone,
+                            'alt_phone' => $altPhone,
                             'department' => $department ? mb_strtoupper(trim($department)) : null,
                             'is_demo' => false,
                         ]
                     );
 
-                    // 2. Homologación de Cartera
-                    $portfolio = $this->resolvePortfolio($portfolioNameRaw);
-                    if (! $portfolio && $portfolioNameRaw) {
-                        $this->addObservation($import->id, $rowNumber, 'ENTIDAD', $portfolioNameRaw, 'warning', "Cartera '{$portfolioNameRaw}' no homologada. Se utilizó cartera general.");
-                    }
+                    // 2. Cuenta del deudor: identificada por CADENA y relacionada a la cartera comercial y entidad financiera
+                    $accCode = $accountNumberRaw !== null && trim((string) $accountNumberRaw) !== ''
+                        ? trim((string) $accountNumberRaw)
+                        : "CAD-{$docNumber}";
 
-                    // 3. Cuenta de Deudor (un DNI puede poseer múltiples cuentas/cadenas independientes)
-                    $accCode = $accountNumberRaw !== null ? trim((string) $accountNumberRaw) : "ACC-{$docNumber}";
                     $account = ClientAccount::updateOrCreate(
                         [
                             'client_id' => $client->id,
                             'account_number' => $accCode,
+                            'portfolio_id' => $portfolio->id,
                         ],
                         [
-                            'portfolio_id' => $portfolio?->id ?? 1,
+                            'entity_id' => $financialEntity?->id,
+                            'entity_name_raw' => $entidadRaw ? mb_strtoupper(trim($entidadRaw)) : null,
                             'capital_amount' => $capital,
                             'interest_amount' => $interest,
                             'total_debt' => $totalDebt > 0 ? $totalDebt : ($capital + $interest),
                             'accumulated_payment' => $accumPayment,
-                            'debt_age_bucket' => $cosechaRaw ? mb_strtoupper(trim((string) $cosechaRaw)) : null,
+                            'debt_age_bucket' => $cosechaRaw ? mb_strtoupper(trim((string) $cosechaRaw)) : ($anoCastigo ?: ($segmento ?: null)),
                             'currency' => 'PEN',
-                            'status' => $accountStatus ?: 'activa',
+                            'status' => 'activa',
                             'payment_status' => $paymentStatus,
                             'is_demo' => false,
                         ]
                     );
 
-                    // 4. Homologación de Asesor (NO inventar asesores si el archivo no incluye este dato)
-                    $advisor = $this->resolveAdvisor($advisorNameRaw);
-                    if (! $advisor && $advisorNameRaw) {
-                        $this->addObservation($import->id, $rowNumber, 'ASESOR', $advisorNameRaw, 'warning', "Asesor '{$advisorNameRaw}' no homologado. Asignación registrada sin asesor asignado.");
-                    }
-
-                    // 5. Asignación en el periodo (NO sobrescribe asignaciones de periodos anteriores)
+                    // 3. Asignación en el periodo: assignments.advisor_id = NULL (no existe asesor_codigo en el Excel)
                     Assignment::updateOrCreate(
                         [
                             'client_account_id' => $account->id,
                             'assignment_period_id' => $period->id,
                         ],
                         [
-                            'advisor_id' => $advisor?->id, // NULL si no está especificado. No inventar IDs ficticios.
+                            'advisor_id' => null, // NULL: no se inventan asesores ni se hereda del último llamante
                             'assigned_at' => Carbon::now('America/Lima'),
-                            'status' => $assignmentStatus ?: 'vigente',
+                            'status' => 'vigente',
                             'is_demo' => false,
                         ]
                     );
@@ -622,6 +607,149 @@ class ImportService
         if ($alias) return $alias->advisor;
 
         return Advisor::where('name', 'like', "%{$clean}%")->first();
+    }
+
+    public function resolveInternalPortfolio(Portfolio|int|string|null $input): Portfolio
+    {
+        if ($input instanceof Portfolio) {
+            return $input;
+        }
+
+        if (is_numeric($input)) {
+            $p = Portfolio::find((int) $input);
+            if ($p) {
+                return $p;
+            }
+        }
+
+        if (is_string($input) && trim($input) !== '') {
+            $clean = trim($input);
+            $p = Portfolio::where('code', $clean)
+                ->orWhere('name', $clean)
+                ->first();
+            if ($p) {
+                return $p;
+            }
+
+            // Variación por slug / snake_case (ej. "TEC CENTER" -> "TEC_CENTER")
+            $cleanCode = Str::upper(Str::snake($clean));
+            $p = Portfolio::where('code', $cleanCode)->orWhere('name', $cleanCode)->first();
+            if ($p) {
+                return $p;
+            }
+
+            // Búsqueda por coincidencia
+            $p = Portfolio::where('name', 'like', "%{$clean}%")->first();
+            if ($p) {
+                return $p;
+            }
+        }
+
+        // Por defecto, asignar a la cartera comercial principal TEC CENTER
+        return Portfolio::firstOrCreate(
+            ['code' => 'TEC_CENTER'],
+            [
+                'name' => 'TEC CENTER',
+                'type' => 'internal',
+                'active' => true,
+            ]
+        );
+    }
+
+    public function resolveEntity(?string $name): ?Entity
+    {
+        if (! $name || trim($name) === '') {
+            return null;
+        }
+
+        $clean = mb_strtoupper(trim($name));
+        $code = Str::slug($clean, '_');
+        if (strlen($code) > 20) {
+            $code = substr($code, 0, 20);
+        }
+
+        return Entity::firstOrCreate(
+            ['name' => $clean],
+            [
+                'code' => $code ?: 'ENT_' . substr(md5($clean), 0, 8),
+                'active' => true,
+            ]
+        );
+    }
+
+    /**
+     * Retorna las 24 columnas oficiales del archivo de asignación.
+     */
+    public static function getOfficialColumns(): array
+    {
+        return [
+            'CADENA',
+            'DOCUMENTO',
+            'TITULAR',
+            'AÑO_CASTIGO',
+            'DPTO',
+            'EDAD',
+            'SEXO',
+            'ESTADO_CIVIL',
+            'SEGMENTO',
+            'MC',
+            'SITUACION',
+            'MEJOR_REACCION',
+            'CEL',
+            'ULTIMA_GESTION',
+            'CEL2',
+            'MEJOR_GESTION',
+            'CEL3',
+            'ENTIDAD',
+            'COSECHA',
+            'CAPITAL',
+            'INTERESES',
+            'DEUDA_TOTAL',
+            'ACUM_PAGO',
+            'ESTADO_PAGO',
+        ];
+    }
+
+    /**
+     * Genera la plantilla oficial descargable en formato CSV con UTF-8 BOM.
+     */
+    public static function getOfficialAssignmentTemplateCsv(): string
+    {
+        $headers = self::getOfficialColumns();
+        $sampleRow = [
+            'CAD-00101',
+            '48729104',
+            'QUISPE FLORES JUAN CARLOS',
+            '2024',
+            'LIMA',
+            '38',
+            'M',
+            'SOLTERO',
+            'CASTIGO',
+            'NO',
+            'VIGENTE',
+            'CONTACTO CON TITULAR',
+            '987654321',
+            '2026-10-15',
+            '912345678',
+            'PROMESA DE PAGO',
+            '',
+            'BCP',
+            '202401',
+            '2500.00',
+            '350.00',
+            '2850.00',
+            '0.00',
+            'PENDIENTE',
+        ];
+
+        $bom = "\xEF\xBB\xBF";
+        $csv = implode(',', $headers) . "\r\n";
+        $csv .= implode(',', array_map(function ($val) {
+            return str_contains($val, ',') ? '"' . $val . '"' : $val;
+        }, $sampleRow)) . "\r\n";
+
+        return $bom . $csv;
     }
 
     protected function addObservation(

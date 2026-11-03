@@ -70,6 +70,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // Importaciones masivas y staging
     Route::prefix('imports')->group(function () {
         Route::get('/', [ImportController::class, 'index']);
+        Route::get('/template/{type}', [ImportController::class, 'downloadTemplate']);
         Route::post('/assignments', [ImportController::class, 'importAssignments']);
         Route::post('/payments', [ImportController::class, 'importPayments']);
         Route::get('/{id}', [ImportController::class, 'show']);

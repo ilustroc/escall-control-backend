@@ -228,9 +228,10 @@ class AssignmentImportAndLinkageTest extends TestCase
         $this->assertEquals(5, $assignmentCount1);
 
         // Verificar que ESTADO y ESTADO_PAGO conviven correctamente sin pisarse
-        $accCesar = ClientAccount::where('account_number', 'CAD-OCT-004')->first();
+        $accCesar = ClientAccount::with('assignments')->where('account_number', 'CAD-OCT-004')->first();
         $this->assertNotNull($accCesar);
-        $this->assertEquals('vigente', $accCesar->status, 'ESTADO operativo preservado en status');
+        $this->assertEquals('activa', $accCesar->status);
+        $this->assertEquals('vigente', $accCesar->assignments->first()?->status);
         $this->assertEquals('PENDIENTE', $accCesar->payment_status, 'ESTADO_PAGO preservado en payment_status');
 
         $accGloria = ClientAccount::where('account_number', 'CAD-OCT-005')->first();
@@ -248,5 +249,186 @@ class AssignmentImportAndLinkageTest extends TestCase
         $this->assertEquals($clientCount1, $clientCount2, 'No se deben duplicar clientes al re-importar.');
         $this->assertEquals($accountCount1, $accountCount2, 'No se deben duplicar cuentas al re-importar.');
         $this->assertEquals($assignmentCount1, $assignmentCount2, 'No se deben duplicar asignaciones al re-importar.');
+    }
+
+    /**
+     * Comprueba el catálogo de carteras con TEC CENTER y KP INVEST como carteras internas.
+     */
+    public function test_carteras_catalog_returns_internal_business_portfolios(): void
+    {
+        $admin = User::where('email', 'admin@escall.pe')->first();
+
+        $response = $this->actingAs($admin, 'sanctum')
+            ->getJson('/api/catalogs/carteras?type=internal&exclude_demo=true');
+
+        $response->assertStatus(200);
+        $data = $response->json('data');
+
+        $codes = collect($data)->pluck('code')->all();
+        $this->assertContains('TEC_CENTER', $codes);
+        $this->assertContains('KP_INVEST', $codes);
+        $this->assertNotContains('CARTERA_A', $codes);
+
+        $tec = collect($data)->firstWhere('code', 'TEC_CENTER');
+        $this->assertEquals('internal', $tec['type']);
+        $this->assertEquals('TEC CENTER', $tec['name']);
+    }
+
+    /**
+     * Comprueba la descarga de la plantilla oficial con exactamente las 24 columnas oficiales y UTF-8 BOM.
+     */
+    public function test_official_template_download_has_exact_24_columns(): void
+    {
+        $admin = User::where('email', 'admin@escall.pe')->first();
+
+        $response = $this->actingAs($admin, 'sanctum')
+            ->get('/api/imports/template/asignaciones');
+
+        $response->assertStatus(200);
+        $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+
+        $content = $response->getContent();
+        // UTF-8 BOM presente
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $content);
+
+        // Cabeceras exactas
+        $lines = explode("\r\n", $content);
+        $headerLine = str_replace("\xEF\xBB\xBF", '', $lines[0]);
+        $headers = explode(',', $headerLine);
+
+        $expectedColumns = ImportService::getOfficialColumns();
+        $this->assertEquals(24, count($headers));
+        $this->assertEquals($expectedColumns, $headers);
+
+        // No debe contener campos inventados
+        $this->assertNotContains('asesor_codigo', $headers);
+        $this->assertNotContains('cartera_codigo', $headers);
+        $this->assertNotContains('direccion', $headers);
+    }
+
+    /**
+     * Comprueba importación a TEC CENTER y KP INVEST con entidad financiera vinculada y sin asesor inventado.
+     */
+    public function test_import_assignments_to_tec_center_and_kp_invest_with_financial_entities(): void
+    {
+        $tecCenter = Portfolio::firstOrCreate(['code' => 'TEC_CENTER'], [
+            'name' => 'TEC CENTER',
+            'type' => 'internal',
+            'active' => true,
+        ]);
+
+        $kpInvest = Portfolio::firstOrCreate(['code' => 'KP_INVEST'], [
+            'name' => 'KP INVEST',
+            'type' => 'internal',
+            'active' => true,
+        ]);
+
+        $csvContent = implode("\n", [
+            'CADENA,DOCUMENTO,TITULAR,AÑO_CASTIGO,DPTO,EDAD,SEXO,ESTADO_CIVIL,SEGMENTO,MC,SITUACION,MEJOR_REACCION,CEL,ULTIMA_GESTION,CEL2,MEJOR_GESTION,CEL3,ENTIDAD,COSECHA,CAPITAL,INTERESES,DEUDA_TOTAL,ACUM_PAGO,ESTADO_PAGO',
+            'CAD-TEC-1,71234567,DEUDOR TEC CENTER,2024,LIMA,30,M,SOLTERO,PRIME,MC1,ACTIVO,CONTESTA,987111222,2026-10-10,,,,BCP,202401,3000.00,450.00,3450.00,0.00,PENDIENTE',
+            'CAD-KP-1,72345678,DEUDOR KP INVEST,2024,AREQUIPA,35,F,CASADA,SUBPRIME,MC2,ACTIVO,TITULAR,987333444,2026-10-12,,,,INTERBANK,202402,5000.00,800.00,5800.00,200.00,VIGENTE',
+        ]);
+
+        $importService = app(ImportService::class);
+
+        // Importación hacia TEC CENTER
+        $importTec = $importService->processAssignments($csvContent, 'tec_import.csv', '202610', 'TEC_CENTER');
+        $this->assertEquals(2, $importTec->valid_rows);
+
+        $accTec = ClientAccount::with(['portfolio', 'entity', 'assignments'])->where('account_number', 'CAD-TEC-1')->first();
+        $this->assertNotNull($accTec);
+        $this->assertEquals($tecCenter->id, $accTec->portfolio_id);
+        $this->assertEquals('TEC CENTER', $accTec->portfolio->name);
+        $this->assertEquals('BCP', $accTec->entity->name);
+        $this->assertNull($accTec->assignments->first()?->advisor_id);
+
+        // Importación hacia KP INVEST
+        $importKp = $importService->processAssignments($csvContent, 'kp_import.csv', '202610', $kpInvest);
+        $this->assertEquals(2, $importKp->valid_rows);
+
+        $accKp = ClientAccount::with(['portfolio', 'entity', 'assignments'])->where('account_number', 'CAD-KP-1')->where('portfolio_id', $kpInvest->id)->first();
+        $this->assertNotNull($accKp);
+        $this->assertEquals($kpInvest->id, $accKp->portfolio_id);
+        $this->assertEquals('KP INVEST', $accKp->portfolio->name);
+        $this->assertEquals('INTERBANK', $accKp->entity->name);
+        $this->assertNull($accKp->assignments->first()?->advisor_id);
+    }
+
+    /**
+     * Comprueba que gestiones de carteras CRM técnicas (ej. EXPERTIS_OCTUBRE_2026)
+     * SIN homologar NO se vinculan a cuentas de carteras comerciales (TEC CENTER),
+     * permaneciendo pendientes sin vinculación forzada.
+     */
+    public function test_crm_source_interactions_without_homologation_do_not_link_to_business_portfolios(): void
+    {
+        $tecCenter = Portfolio::firstOrCreate(['code' => 'TEC_CENTER'], [
+            'name' => 'TEC CENTER',
+            'type' => 'internal',
+            'active' => true,
+        ]);
+
+        $expertisSource = Portfolio::firstOrCreate(['code' => 'EXPERTIS_OCTUBRE_2026'], [
+            'name' => 'EXPERTIS_OCTUBRE_2026',
+            'type' => 'crm_source',
+            'internal_portfolio_id' => null, // SIN homologación
+            'active' => true,
+        ]);
+
+        $periodOct = AssignmentPeriod::firstOrCreate(['code' => '202610'], [
+            'name' => 'Octubre 2026',
+            'start_date' => '2026-10-01',
+            'end_date' => '2026-10-31',
+            'is_active' => true,
+        ]);
+
+        $doc = '60123456';
+        $client = Client::create([
+            'document_type' => 'DNI',
+            'document_number' => $doc,
+            'full_name' => 'CLIENTE PRUEBA SIN HOMOLOGAR',
+        ]);
+
+        $acc = ClientAccount::create([
+            'client_id' => $client->id,
+            'portfolio_id' => $tecCenter->id,
+            'account_number' => 'CAD-TEC-TEST',
+            'total_debt' => 1200.00,
+        ]);
+
+        Assignment::create([
+            'client_account_id' => $acc->id,
+            'assignment_period_id' => $periodOct->id,
+            'assigned_at' => Carbon::now(),
+            'status' => 'vigente',
+        ]);
+
+        // Gestión procedente del CRM con cartera técnica EXPERTIS_OCTUBRE_2026
+        $interaction = Interaction::create([
+            'source_fingerprint' => hash('sha256', 'test_expertis_unhomologated_' . uniqid()),
+            'managed_at' => Carbon::parse('2026-10-14 09:15:00'),
+            'client_id' => null,
+            'advisor_id' => 1,
+            'portfolio_id' => $expertisSource->id,
+            'portfolio_code_raw' => 'EXPERTIS_OCTUBRE_2026',
+            'document_number' => $doc,
+            'contact_result_id' => 15,
+            'is_valid' => true,
+        ]);
+
+        $linkService = app(LinkHistoricalInteractionsService::class);
+        $stats = $linkService->linkUnlinkedInteractions(periodCode: '202610');
+
+        $interaction->refresh();
+        $this->assertNull($interaction->client_id, 'No debe vincularse mientras la cartera técnica no esté homologada.');
+        $this->assertGreaterThan(0, $stats['pending_portfolio_mismatch']);
+
+        // Ahora formalizamos la homologación técnica -> comercial
+        $expertisSource->update(['internal_portfolio_id' => $tecCenter->id]);
+
+        // Re-ejecución idempotente
+        $linkService->linkUnlinkedInteractions(periodCode: '202610');
+
+        $interaction->refresh();
+        $this->assertEquals($client->id, $interaction->client_id, 'Al contar con homologación formal, la gestión debe vincularse correctamente.');
     }
 }

@@ -45,7 +45,7 @@ class CatalogsAndInteractionsApiTest extends TestCase
             ->getJson('/api/catalogs/carteras');
 
         $response->assertStatus(200);
-        $this->assertCount(3, $response->json('data'));
+        $this->assertGreaterThanOrEqual(3, count($response->json('data')));
         $this->assertSame('CARTERA A', $response->json('data.0.name'));
     }
 

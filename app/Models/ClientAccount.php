@@ -16,6 +16,8 @@ class ClientAccount extends Model
     protected $fillable = [
         'client_id',
         'portfolio_id',
+        'entity_id',
+        'entity_name_raw',
         'account_number',
         'capital_amount',
         'interest_amount',
@@ -41,6 +43,11 @@ class ClientAccount extends Model
     public function client(): BelongsTo
     {
         return $this->belongsTo(Client::class);
+    }
+
+    public function entity(): BelongsTo
+    {
+        return $this->belongsTo(Entity::class);
     }
 
     public function portfolio(): BelongsTo

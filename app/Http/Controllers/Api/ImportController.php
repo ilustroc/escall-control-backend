@@ -32,19 +32,22 @@ class ImportController extends Controller
             'file' => 'nullable|file',
             'content' => 'nullable|string',
             'period' => 'required|string|size:6',
+            'portfolio' => 'nullable|string',
+            'portfolio_id' => 'nullable|string',
         ]);
 
         $period = $request->input('period');
+        $portfolioInput = $request->input('portfolio') ?? $request->input('portfolio_id');
         $fileName = 'asignaciones_' . $period . '_' . time() . '.csv';
 
         if ($request->hasFile('file')) {
             $file = $request->file('file');
             $fileName = $file->getClientOriginalName();
-            $import = $this->importService->processAssignments($file, $fileName, $period, $user);
+            $import = $this->importService->processAssignments($file, $fileName, $period, $portfolioInput, $user);
         } elseif ($request->filled('content')) {
             $content = $request->input('content');
             $fileName = $request->input('file_name', $fileName);
-            $import = $this->importService->processAssignments($content, $fileName, $period, $user);
+            $import = $this->importService->processAssignments($content, $fileName, $period, $portfolioInput, $user);
         } else {
             return response()->json(['message' => 'Debe adjuntar un archivo o contenido de texto CSV.'], Response::HTTP_UNPROCESSABLE_ENTITY);
         }
@@ -296,5 +299,26 @@ class ImportController extends Controller
 
             fclose($handle);
         }, Response::HTTP_OK, $headers);
+    }
+
+    /**
+     * Descarga la plantilla oficial en CSV con UTF-8 BOM.
+     */
+    public function downloadTemplate(string $type): Response
+    {
+        if ($type === 'asignaciones') {
+            $content = ImportService::getOfficialAssignmentTemplateCsv();
+            $filename = 'plantilla_asignaciones_oficial_24col.csv';
+        } elseif ($type === 'pagos') {
+            $content = "\xEF\xBB\xBFCODIGO,ASESORES,FECHA,MONTO,OPERACIÓN\r\n27834618-TRUJILLO,ASESOR DEMO,2026-11-01,150.00,OP-100293\r\n";
+            $filename = 'plantilla_pagos_oficial.csv';
+        } else {
+            return response()->json(['message' => 'Tipo de plantilla no soportado.'], Response::HTTP_NOT_FOUND);
+        }
+
+        return response($content, 200, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+        ]);
     }
 }

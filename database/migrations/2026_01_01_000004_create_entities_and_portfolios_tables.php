@@ -21,7 +21,7 @@ return new class extends Migration
 
         Schema::create('portfolios', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('entity_id')->constrained('entities')->cascadeOnDelete();
+            $table->foreignId('entity_id')->nullable()->constrained('entities')->cascadeOnDelete();
             $table->string('code', 50)->unique();
             $table->string('name', 150);
             $table->text('description')->nullable();

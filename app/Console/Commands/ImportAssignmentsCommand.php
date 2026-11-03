@@ -16,6 +16,7 @@ class ImportAssignmentsCommand extends Command
     protected $signature = 'escall:import-assignments
                             {file : Ruta del archivo oficial (.csv, .tsv, .xlsx)}
                             {--period= : Código del periodo (ej. 202610)}
+                            {--portfolio= : Cartera comercial interna (TEC_CENTER, KP_INVEST)}
                             {--link : Ejecutar automáticamente la vinculación de gestiones tras importar}';
 
     /**
@@ -32,6 +33,7 @@ class ImportAssignmentsCommand extends Command
     {
         $filePath = $this->argument('file');
         $period = $this->option('period');
+        $portfolio = $this->option('portfolio') ?? 'TEC_CENTER';
 
         if (! file_exists($filePath)) {
             $this->error("El archivo especificado no existe: {$filePath}");
@@ -50,10 +52,11 @@ class ImportAssignmentsCommand extends Command
         $this->info('==========================================================================');
         $this->line(" Archivo: {$fileName}");
         $this->line(" Periodo: {$period}");
+        $this->line(" Cartera: {$portfolio}");
         $this->newLine();
 
-        $this->info("Procesando archivo con validación multiformato y homologación de carteras...");
-        $import = $importService->processAssignments($filePath, $fileName, $period);
+        $this->info("Procesando archivo con validación multiformato y asignación a cartera comercial...");
+        $import = $importService->processAssignments($filePath, $fileName, $period, $portfolio);
 
         $this->table(
             ['Métrica de Carga', 'Valor'],
@@ -78,11 +81,11 @@ class ImportAssignmentsCommand extends Command
             $this->table(
                 ['Métrica de Vinculación', 'Cantidad'],
                 [
-                    ['Gestiones evaluadas sin cliente', $stats['evaluated_unlinked']],
-                    ['Gestiones vinculadas exitosamente', $stats['linked_successfully']],
-                    ['Pendientes: Titular no figura en clientes', $stats['pending_client_not_found']],
-                    ['Pendientes: Cartera no coincide (cross-portfolio)', $stats['pending_portfolio_mismatch']],
-                    ['Promesas de pago vinculadas', $stats['promises_linked']],
+                    ['Gestiones evaluadas sin cliente', $stats['total_unlinked_evaluated'] ?? 0],
+                    ['Gestiones vinculadas exitosamente', $stats['linked_successfully'] ?? 0],
+                    ['Pendientes: Titular no figura en clientes', $stats['pending_no_client'] ?? 0],
+                    ['Pendientes: Cartera no coincide (cross-portfolio)', $stats['pending_portfolio_mismatch'] ?? 0],
+                    ['Promesas de pago vinculadas', $stats['promises_updated'] ?? 0],
                 ]
             );
         }

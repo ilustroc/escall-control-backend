@@ -44,7 +44,7 @@ class LinkHistoricalInteractionsService
             'dry_run' => $dryRun,
         ];
 
-        $query = Interaction::whereNull('client_id')->where('is_valid', true);
+        $query = Interaction::whereNull('client_id')->where('is_valid', true)->with('portfolio');
 
         if ($portfolioCode) {
             $query->where('portfolio_code_raw', $portfolioCode);
@@ -111,9 +111,17 @@ class LinkHistoricalInteractionsService
                 continue;
             }
 
-            // 1. Filtrar cuentas que pertenezcan a la misma cartera de la interacción
+            // 1. Filtrar cuentas que pertenezcan a la misma cartera o cartera comercial interna formalmente homologada
             $matchingPortfolioAccounts = $accounts->filter(function (ClientAccount $acc) use ($interaction) {
-                return (int) $acc->portfolio_id === (int) $interaction->portfolio_id;
+                if ((int) $acc->portfolio_id === (int) $interaction->portfolio_id) {
+                    return true;
+                }
+                // Si la cartera del SP tiene asignada formalmente una cartera comercial interna (internal_portfolio_id)
+                $interactionPortfolio = $interaction->portfolio;
+                if ($interactionPortfolio && $interactionPortfolio->internal_portfolio_id !== null) {
+                    return (int) $acc->portfolio_id === (int) $interactionPortfolio->internal_portfolio_id;
+                }
+                return false;
             });
 
             if ($matchingPortfolioAccounts->isEmpty()) {

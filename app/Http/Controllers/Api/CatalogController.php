@@ -17,16 +17,24 @@ class CatalogController extends Controller
      */
     public function carteras(Request $request): JsonResponse
     {
-        $portfolios = Portfolio::with('entity')
-            ->where('active', true)
-            ->get()
+        $query = Portfolio::with('entity')->where('active', true);
+        if ($type = $request->query('type')) {
+            $query->where('type', $type);
+        }
+        if ($request->boolean('exclude_demo')) {
+            $query->whereNotIn('code', ['CARTERA_A', 'CARTERA_B', 'CARTERA_C']);
+        }
+
+        $portfolios = $query->get()
             ->map(function (Portfolio $p) {
                 return [
                     'id' => (string) $p->id,
                     'code' => $p->code,
                     'name' => $p->name,
+                    'type' => $p->type,
+                    'internalPortfolioId' => $p->internal_portfolio_id ? (string) $p->internal_portfolio_id : null,
                     'description' => $p->description,
-                    'entityId' => (string) $p->entity_id,
+                    'entityId' => $p->entity_id ? (string) $p->entity_id : null,
                     'entityName' => $p->entity?->name,
                     'entityCode' => $p->entity?->code,
                 ];
