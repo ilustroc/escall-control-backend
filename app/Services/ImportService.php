@@ -381,11 +381,33 @@ class ImportService
     }
 
     /**
-     * Parsea CSV o TSV tolerando comas, punto y coma o tabuladores.
+     * Parsea archivos CSV, TSV y XLSX tolerando comas, punto y coma o tabuladores.
      */
     protected function parseFileContent(UploadedFile|string $fileOrContent): array
     {
-        $content = is_string($fileOrContent) ? $fileOrContent : file_get_contents($fileOrContent->getRealPath());
+        // 1. Detección de XLSX mediante extensión o magic bytes PK\x03\x04
+        if ($fileOrContent instanceof UploadedFile) {
+            $ext = strtolower($fileOrContent->getClientOriginalExtension());
+            if ($ext === 'xlsx' || $this->isZipArchive($fileOrContent->getRealPath())) {
+                return $this->parseXlsxFile($fileOrContent->getRealPath());
+            }
+            $content = file_get_contents($fileOrContent->getRealPath());
+        } elseif (is_string($fileOrContent) && file_exists($fileOrContent)) {
+            if (str_ends_with(strtolower($fileOrContent), '.xlsx') || $this->isZipArchive($fileOrContent)) {
+                return $this->parseXlsxFile($fileOrContent);
+            }
+            $content = file_get_contents($fileOrContent);
+        } elseif (is_string($fileOrContent) && str_starts_with($fileOrContent, "PK\x03\x04")) {
+            $temp = tempnam(sys_get_temp_dir(), 'xlsx_');
+            file_put_contents($temp, $fileOrContent);
+            $rows = $this->parseXlsxFile($temp);
+            @unlink($temp);
+            return $rows;
+        } else {
+            $content = (string) $fileOrContent;
+        }
+
+        // 2. Procesamiento de texto CSV / TSV
         $content = str_replace(["\r\n", "\r"], "\n", $content);
         $lines = explode("\n", trim($content));
 
@@ -413,6 +435,110 @@ class ImportService
         }
 
         return $rows;
+    }
+
+    protected function isZipArchive(string $path): bool
+    {
+        $fh = @fopen($path, 'rb');
+        if (! $fh) return false;
+        $bytes = fread($fh, 4);
+        fclose($fh);
+        return $bytes === "PK\x03\x04";
+    }
+
+    protected function parseXlsxFile(string $filePath): array
+    {
+        $zip = new \ZipArchive();
+        if ($zip->open($filePath) !== true) {
+            return [];
+        }
+
+        $sharedStrings = [];
+        $stringsXml = $zip->getFromName('xl/sharedStrings.xml');
+        if ($stringsXml !== false) {
+            $xml = @simplexml_load_string($stringsXml);
+            if ($xml) {
+                foreach ($xml->si as $val) {
+                    if (isset($val->t)) {
+                        $sharedStrings[] = (string) $val->t;
+                    } elseif (isset($val->r)) {
+                        $str = '';
+                        foreach ($val->r as $run) {
+                            $str .= (string) $run->t;
+                        }
+                        $sharedStrings[] = $str;
+                    } else {
+                        $sharedStrings[] = '';
+                    }
+                }
+            }
+        }
+
+        $sheetXml = $zip->getFromName('xl/worksheets/sheet1.xml');
+        if ($sheetXml === false) {
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $name = $zip->getNameIndex($i);
+                if (str_starts_with($name, 'xl/worksheets/sheet') && str_ends_with($name, '.xml')) {
+                    $sheetXml = $zip->getFromIndex($i);
+                    break;
+                }
+            }
+        }
+        $zip->close();
+
+        if ($sheetXml === false) {
+            return [];
+        }
+
+        $xml = @simplexml_load_string($sheetXml);
+        if (! $xml || ! isset($xml->sheetData)) {
+            return [];
+        }
+
+        $rows = [];
+        foreach ($xml->sheetData->row as $r) {
+            $rowCells = [];
+            $colIndex = 0;
+            foreach ($r->c as $c) {
+                $cellRef = (string) $c['r'];
+                preg_match('/^[A-Z]+/', $cellRef, $matches);
+                $colLetter = $matches[0] ?? '';
+                $targetCol = $this->columnLetterToIndex($colLetter);
+
+                while ($colIndex < $targetCol) {
+                    $rowCells[] = '';
+                    $colIndex++;
+                }
+
+                $type = (string) ($c['t'] ?? '');
+                $val = '';
+                if ($type === 's') {
+                    $idx = (int) $c->v;
+                    $val = $sharedStrings[$idx] ?? '';
+                } elseif ($type === 'inlineStr' && isset($c->is->t)) {
+                    $val = (string) $c->is->t;
+                } elseif (isset($c->v)) {
+                    $val = (string) $c->v;
+                }
+
+                $rowCells[] = $val;
+                $colIndex++;
+            }
+            $rows[] = $rowCells;
+        }
+
+        return $rows;
+    }
+
+    protected function columnLetterToIndex(string $letter): int
+    {
+        $letter = strtoupper($letter);
+        $len = strlen($letter);
+        $index = 0;
+        for ($i = 0; $i < $len; $i++) {
+            $index = $index * 26 + (ord($letter[$i]) - ord('A') + 1);
+        }
+        return $index - 1;
     }
 
     protected function mapHeaders(array $headers): array

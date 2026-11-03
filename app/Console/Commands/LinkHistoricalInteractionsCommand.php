@@ -65,6 +65,32 @@ class LinkHistoricalInteractionsCommand extends Command
             ]
         );
 
+        $this->newLine();
+        $this->info('==========================================================================');
+        $this->info(' TABLA DE CONTROL OPERACIONAL POR PERIODO Y CARTERA ');
+        $this->info('==========================================================================');
+
+        $summary = $linkService->getPortfolioPeriodSummary($period);
+        $summaryTable = [];
+        foreach ($summary as $row) {
+            $summaryTable[] = [
+                $row['periodo'],
+                $row['cartera'],
+                $row['clientes'],
+                $row['cuentas'],
+                $row['asignaciones'],
+                $row['gestiones'],
+                $row['vinculadas'],
+                $row['pendientes'],
+                $row['estado'],
+            ];
+        }
+
+        $this->table(
+            ['PERIODO', 'CARTERA', 'CLIENTES', 'CUENTAS', 'ASIGNACIONES', 'GESTIONES', 'VINCULADAS', 'PENDIENTES', 'ESTADO'],
+            $summaryTable
+        );
+
         $this->info('Proceso de vinculación finalizado con éxito.');
 
         return Command::SUCCESS;

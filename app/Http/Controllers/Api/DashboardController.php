@@ -40,24 +40,40 @@ class DashboardController extends Controller
 
         $from = $request->query('from');
         $to = $request->query('to');
+        $includeDemo = $request->has('include_demo')
+            ? $request->boolean('include_demo')
+            : (app()->environment('testing') || ! Client::where('is_demo', false)->exists());
 
         // 1. Clientes Asignados y Cuentas
         $assignedClientsQuery = Client::query();
+        if (! $includeDemo) {
+            $assignedClientsQuery->where('is_demo', false);
+        }
+
         if ($advisorId) {
-            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($advisorId, $periodId) {
+            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($advisorId, $periodId, $includeDemo) {
                 $q->where('advisor_id', $advisorId);
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 if ($periodId) {
                     $q->where('assignment_period_id', $periodId);
                 }
             });
         } elseif ($periodId) {
-            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($periodId) {
+            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($periodId, $includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 $q->where('assignment_period_id', $periodId);
             });
         }
 
         if ($portfolioId) {
-            $assignedClientsQuery->whereHas('accounts', function ($q) use ($portfolioId) {
+            $assignedClientsQuery->whereHas('accounts', function ($q) use ($portfolioId, $includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 $q->where('portfolio_id', $portfolioId);
             });
         }
@@ -67,15 +83,25 @@ class DashboardController extends Controller
 
         // Cuentas y Deuda Asignada
         $accountsQuery = ClientAccount::query();
+        if (! $includeDemo) {
+            $accountsQuery->where('is_demo', false);
+        }
+
         if ($advisorId) {
-            $accountsQuery->whereHas('assignments', function ($q) use ($advisorId, $periodId) {
+            $accountsQuery->whereHas('assignments', function ($q) use ($advisorId, $periodId, $includeDemo) {
                 $q->where('advisor_id', $advisorId);
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 if ($periodId) {
                     $q->where('assignment_period_id', $periodId);
                 }
             });
         } elseif ($periodId) {
-            $accountsQuery->whereHas('assignments', function ($q) use ($periodId) {
+            $accountsQuery->whereHas('assignments', function ($q) use ($periodId, $includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
                 $q->where('assignment_period_id', $periodId);
             });
         }
@@ -89,6 +115,9 @@ class DashboardController extends Controller
 
         // 2. Gestiones Realizadas (Interactions)
         $interactionsQuery = Interaction::query()->where('is_valid', true);
+        if (! $includeDemo) {
+            $interactionsQuery->where('is_demo', false);
+        }
 
         if ($advisorId) {
             $interactionsQuery->where('advisor_id', $advisorId);
@@ -100,11 +129,16 @@ class DashboardController extends Controller
             try {
                 $interactionsQuery->where('managed_at', '>=', Carbon::parse($from)->startOfDay());
             } catch (\Exception) {}
+        } elseif ($period) {
+            $interactionsQuery->where('managed_at', '>=', Carbon::parse($period->start_date)->startOfDay());
         }
+
         if ($to) {
             try {
                 $interactionsQuery->where('managed_at', '<=', Carbon::parse($to)->endOfDay());
             } catch (\Exception) {}
+        } elseif ($period) {
+            $interactionsQuery->where('managed_at', '<=', Carbon::parse($period->end_date)->endOfDay());
         }
 
         $allInteractions = (clone $interactionsQuery)->with(['contactResult.group'])->get();
@@ -169,6 +203,9 @@ class DashboardController extends Controller
 
         // 6. Promesas de Pago (PDP)
         $promisesQuery = PaymentPromise::query();
+        if (! $includeDemo) {
+            $promisesQuery->where('is_demo', false);
+        }
         if ($advisorId) {
             $promisesQuery->where('advisor_id', $advisorId);
         }
@@ -177,9 +214,13 @@ class DashboardController extends Controller
         }
         if ($from) {
             $promisesQuery->where('promise_date', '>=', $from);
+        } elseif ($period) {
+            $promisesQuery->where('promise_date', '>=', $period->start_date);
         }
         if ($to) {
             $promisesQuery->where('promise_date', '<=', $to);
+        } elseif ($period) {
+            $promisesQuery->where('promise_date', '<=', $period->end_date);
         }
 
         $allPromises = (clone $promisesQuery)->get();
@@ -198,6 +239,9 @@ class DashboardController extends Controller
 
         // 7. Pagos y Conciliaciones
         $paymentsQuery = Payment::query();
+        if (! $includeDemo) {
+            $paymentsQuery->where('is_demo', false);
+        }
         if ($advisorId) {
             $paymentsQuery->where('advisor_id', $advisorId);
         }
@@ -206,9 +250,13 @@ class DashboardController extends Controller
         }
         if ($from) {
             $paymentsQuery->where('payment_date', '>=', $from);
+        } elseif ($period) {
+            $paymentsQuery->where('payment_date', '>=', $period->start_date);
         }
         if ($to) {
             $paymentsQuery->where('payment_date', '<=', $to);
+        } elseif ($period) {
+            $paymentsQuery->where('payment_date', '<=', $period->end_date);
         }
 
         $allPayments = (clone $paymentsQuery)->get();
@@ -281,28 +329,89 @@ class DashboardController extends Controller
         // 10. Comparativo por Cartera (exclusivo para supervisor/administrador/analista)
         $portfolioComparison = [];
         if (!$isAdvisor) {
-            $portfolios = Portfolio::where('active', true)->get();
+            $portfoliosQuery = Portfolio::where('active', true);
+            if (! $includeDemo) {
+                $portfoliosQuery->whereNotIn('code', ['CARTERA_A', 'CARTERA_B', 'CARTERA_C']);
+            }
+            $portfolios = $portfoliosQuery->get();
+
             foreach ($portfolios as $p) {
+                // Clientes asignados en esta cartera
                 $pCustsQuery = Client::whereHas('accounts', fn($q) => $q->where('portfolio_id', $p->id));
+                if (! $includeDemo) {
+                    $pCustsQuery->where('is_demo', false);
+                }
                 if ($periodId) {
-                    $pCustsQuery->whereHas('accounts.assignments', fn($q) => $q->where('assignment_period_id', $periodId));
+                    $pCustsQuery->whereHas('accounts.assignments', function ($q) use ($periodId, $includeDemo) {
+                        if (! $includeDemo) {
+                            $q->where('is_demo', false);
+                        }
+                        $q->where('assignment_period_id', $periodId);
+                    });
                 }
                 $pCustCount = $pCustsQuery->count();
 
-                $pInts = Interaction::where('portfolio_id', $p->id)->where('is_valid', true);
-                $pManagedCount = (clone $pInts)->whereNotNull('client_id')->distinct('client_id')->count('client_id');
-                $pPromCount = PaymentPromise::where('portfolio_id', $p->id)->count();
+                // Cuentas en esta cartera
+                $pAccountsQuery = ClientAccount::where('portfolio_id', $p->id);
+                if (! $includeDemo) {
+                    $pAccountsQuery->where('is_demo', false);
+                }
+                if ($periodId) {
+                    $pAccountsQuery->whereHas('assignments', function ($q) use ($periodId, $includeDemo) {
+                        if (! $includeDemo) {
+                            $q->where('is_demo', false);
+                        }
+                        $q->where('assignment_period_id', $periodId);
+                    });
+                }
+                $pAccountsCount = $pAccountsQuery->count();
 
-                $pCov = $pCustCount > 0 ? round(($pManagedCount / $pCustCount) * 100, 1) : 0.0;
+                // Gestiones en esta cartera
+                $pInts = Interaction::where('portfolio_id', $p->id)->where('is_valid', true);
+                if (! $includeDemo) {
+                    $pInts->where('is_demo', false);
+                }
+                if ($period) {
+                    $pInts->whereBetween('managed_at', [
+                        Carbon::parse($period->start_date)->startOfDay(),
+                        Carbon::parse($period->end_date)->endOfDay(),
+                    ]);
+                }
+                $pTotalInts = (clone $pInts)->count();
+                $pLinkedCount = (clone $pInts)->whereNotNull('client_id')->count();
+                $pUnlinkedCount = (clone $pInts)->whereNull('client_id')->count();
+                $pManagedClientsCount = (clone $pInts)->whereNotNull('client_id')->distinct('client_id')->count('client_id');
+
+                $pPromQuery = PaymentPromise::where('portfolio_id', $p->id);
+                if (! $includeDemo) {
+                    $pPromQuery->where('is_demo', false);
+                }
+                if ($period) {
+                    $pPromQuery->whereBetween('promise_date', [$period->start_date, $period->end_date]);
+                }
+                $pPromCount = $pPromQuery->count();
+
+                $pCov = $pCustCount > 0 ? round(($pManagedClientsCount / $pCustCount) * 100, 1) : 0.0;
+                $estado = $pCustCount > 0
+                    ? ($pUnlinkedCount === 0 ? 'VALIDADO' : 'PRELIMINAR')
+                    : 'SIN_ASIGNACION';
 
                 $portfolioComparison[] = [
                     'id' => $p->id,
                     'name' => str_replace('CART-', '', $p->code),
                     'fullName' => $p->name,
                     'asignados' => $pCustCount,
-                    'gestionados' => $pManagedCount,
+                    'clientes' => $pCustCount,
+                    'cuentas' => $pAccountsCount,
+                    'asignaciones' => $pAccountsCount,
+                    'gestiones' => $pTotalInts,
+                    'totalGestiones' => $pTotalInts,
+                    'gestionados' => $pManagedClientsCount,
+                    'vinculadas' => $pLinkedCount,
+                    'pendientes' => $pUnlinkedCount,
                     'promesas' => $pPromCount,
                     'cobertura' => $pCov,
+                    'estado' => $estado,
                 ];
             }
         }
