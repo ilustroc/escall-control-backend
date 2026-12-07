@@ -12,9 +12,9 @@
 - **Backend (fuera del DocumentRoot):** `/home/escarperu/apps/escall-control/backend`
 - **Frontend (fuera del DocumentRoot):** `/home/escarperu/apps/escall-control/frontend`
 - **Subdominio HTTPS único:** `https://control.escallperu.com`
-- **DocumentRoot público:** `/home/escarperu/control.escallperu.com`
+- **DocumentRoot público:** `/home/escarperu/public_html/control.escallperu.com`
   - Raíz (`/`) → archivos compilados de React (`dist/`)
-  - `/api/*` → Laravel mediante `api-index.php` y `.htaccess`
+  - `/api/*` → Laravel mediante `api-index.php` y `.htaccess` (código Laravel fuera de `public_html`)
 
 ### Extensiones PHP requeridas (verificar con `composer check-platform-reqs --lock --no-dev`)
 `ctype`, `curl`, `dom`, `fileinfo`, `filter`, `gd`, `hash`, `libxml`, `mbstring`, `openssl`, `pcre`, `pdo_mysql`, `session`, `tokenizer`, `xml`, `xmlwriter`, `zip`, `zlib`.
@@ -72,10 +72,10 @@ npm ci
 npm run build
 
 # Publicar únicamente artefactos públicos en DocumentRoot (nunca .env, vendor, storage, .git ni evidencias)
-mkdir -p /home/escarperu/control.escallperu.com
-cp -R dist/* /home/escarperu/control.escallperu.com/
-cp deploy/cpanel/.htaccess /home/escarperu/control.escallperu.com/.htaccess
-cp /home/escarperu/apps/escall-control/backend/deploy/cpanel/public_html_api_index.php /home/escarperu/control.escallperu.com/api-index.php
+mkdir -p /home/escarperu/public_html/control.escallperu.com
+cp -R dist/* /home/escarperu/public_html/control.escallperu.com/
+cp deploy/cpanel/.htaccess /home/escarperu/public_html/control.escallperu.com/.htaccess
+cp /home/escarperu/apps/escall-control/backend/deploy/cpanel/public_html_api_index.php /home/escarperu/public_html/control.escallperu.com/api-index.php
 ```
 
 ### Nota sobre CPNGINX + Apache
@@ -94,3 +94,29 @@ curl -I https://control.escallperu.com/.env
 curl -I https://control.escallperu.com/.git/HEAD
 curl -I https://control.escallperu.com/evidencias/
 ```
+
+
+---
+
+## 5. Importación física ETL desde `escarperu_production` hacia `escarperu_control`
+
+Una vez ejecutadas las migraciones (incluyendo `2026_12_07_000005_create_production_etl_tables`), ejecutar por SSH:
+
+```bash
+cd /home/escarperu/apps/escall-control/backend
+
+# 1. Aplicar migración de tablas ETL (solo sobre escarperu_control)
+php artisan migrate --force
+
+# 2. Simulación sin escrituras (verifica DATABASE(), CURRENT_USER(), homologación y paridad)
+php artisan escall:import-production --dry-run
+
+# 3. Importación física por etapas (idempotente y reanudable con cursores)
+php artisan escall:import-production --only=clients --batch=1000
+php artisan escall:import-production --only=interactions --batch=1000
+
+# O importación integral en una sola ejecución:
+# php artisan escall:import-production --only=all --batch=1000
+```
+
+> **Importante:** Mantener en `.env` `ESCALL_SYNC_SCHEDULER_ENABLED=false`, `ESCALL_ALLOW_OPERATIONAL_WRITES=false` y `ESCALL_ALLOW_EXTERNAL_PII_TRANSFER=false` incluso al operar con `ESCALL_DATA_SOURCE=local` sobre los datos ya importados en `escarperu_control`.

@@ -173,7 +173,7 @@ class DocumentController extends Controller
         $format = $validated['format'] ?? 'DOCX';
 
         if ($format === 'PDF'
-            && config('escall.data_source') === 'production_readonly'
+            && (config('escall.data_source') === 'production_readonly' || app()->environment('production'))
             && ! config('escall.allow_external_pii_transfer', false)
         ) {
             return response()->json([

@@ -23,9 +23,9 @@ class ImportController extends Controller
      */
     public function importAssignments(Request $request): JsonResponse
     {
-        if (config('escall.data_source') === 'production_readonly' && ! config('escall.allow_operational_writes', false)) {
+        if ((config('escall.data_source') === 'production_readonly' || app()->environment('production')) && ! config('escall.allow_operational_writes', false)) {
             return response()->json([
-                'message' => 'La importación de asignaciones está deshabilitada en modo productivo de solo lectura.',
+                'message' => 'La importación de asignaciones está deshabilitada en modo productivo hasta autorización expresa.',
             ], Response::HTTP_FORBIDDEN);
         }
         $user = $request->user();
@@ -89,9 +89,9 @@ class ImportController extends Controller
      */
     public function importPayments(Request $request): JsonResponse
     {
-        if (config('escall.data_source') === 'production_readonly' && ! config('escall.allow_operational_writes', false)) {
+        if ((config('escall.data_source') === 'production_readonly' || app()->environment('production')) && ! config('escall.allow_operational_writes', false)) {
             return response()->json([
-                'message' => 'La importación de pagos está deshabilitada en modo productivo de solo lectura.',
+                'message' => 'La importación de pagos está deshabilitada en modo productivo hasta autorización expresa.',
             ], Response::HTTP_FORBIDDEN);
         }
         $user = $request->user();

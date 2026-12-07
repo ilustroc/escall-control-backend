@@ -3,9 +3,9 @@
  * ESCALL Control — Front Controller Laravel bajo /api para subdominio único en cPanel.
  *
  * Ubicación real en servidor cPanel (usuario: escarperu):
- *   DocumentRoot del subdominio: /home/escarperu/control.escallperu.com/
- *   Este archivo se copia como:  /home/escarperu/control.escallperu.com/api-index.php
- *   El código fuente Laravel vive FUERA del DocumentRoot en:
+ *   DocumentRoot del subdominio: /home/escarperu/public_html/control.escallperu.com/
+ *   Este archivo se copia como:  /home/escarperu/public_html/control.escallperu.com/api-index.php
+ *   El código fuente Laravel vive FUERA de public_html en:
  *     /home/escarperu/apps/escall-control/backend
  */
 

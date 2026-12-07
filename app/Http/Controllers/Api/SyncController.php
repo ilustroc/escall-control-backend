@@ -122,7 +122,7 @@ class SyncController extends Controller
      */
     public function retry(Request $request): JsonResponse
     {
-        if ($this->prodRead->isProductionReadOnlyMode() && ! config('escall.sync_scheduler_enabled', false)) {
+        if (($this->prodRead->isProductionReadOnlyMode() || app()->environment('production')) && ! config('escall.sync_scheduler_enabled', false)) {
             return response()->json([
                 'message' => 'La sincronización SP está gestionada exclusivamente por Escall-Production y deshabilitada en ESCALL Control.',
             ], Response::HTTP_FORBIDDEN);
