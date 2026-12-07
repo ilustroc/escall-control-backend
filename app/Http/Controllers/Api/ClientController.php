@@ -39,7 +39,8 @@ class ClientController extends Controller
         $periodId = $period?->id;
 
         $query = Client::query();
-        $includeDemo = $request->boolean('include_demo', false) || (app()->environment('testing') && ! Client::where('is_demo', false)->exists());
+        $includeDemo = ! app()->environment('production')
+            && ($request->boolean('include_demo', false) || (app()->environment('testing') && ! Client::where('is_demo', false)->exists()));
         if (! $includeDemo) {
             $query->where('is_demo', false);
         }
@@ -160,16 +161,35 @@ class ClientController extends Controller
             return response()->json(['data' => $detail]);
         }
 
+        $includeDemo = ! app()->environment('production')
+            && ($request->boolean('include_demo', false) || (app()->environment('testing') && ! Client::where('is_demo', false)->exists()));
+
         $client = Client::with([
-            'accounts.portfolio.entity',
-            'accounts.assignments.advisor',
-            'interactions.contactResult.group',
-            'interactions.advisor',
-            'paymentPromises',
-            'payments',
+            'accounts' => function ($q) use ($includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
+                $q->with(['portfolio.entity', 'assignments.advisor']);
+            },
+            'interactions' => function ($q) use ($includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
+                $q->with(['contactResult.group', 'advisor']);
+            },
+            'paymentPromises' => function ($q) use ($includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
+            },
+            'payments' => function ($q) use ($includeDemo) {
+                if (! $includeDemo) {
+                    $q->where('is_demo', false);
+                }
+            },
         ])->find($id);
 
-        if (! $client) {
+        if (! $client || (! $includeDemo && (bool) $client->is_demo)) {
             return response()->json([
                 'message' => 'Cliente no encontrado.',
             ], Response::HTTP_NOT_FOUND);
@@ -211,7 +231,7 @@ class ClientController extends Controller
                 'department' => $client->department,
                 'province' => $client->province,
                 'district' => $client->district,
-                'entity' => $firstAccount?->portfolio?->entity?->name,
+                'entity' => $firstAccount?->entity_name_raw ?? $firstAccount?->portfolio?->entity?->name,
                 'assignedAdvisorId' => $firstAssignment ? (string) $firstAssignment->advisor_id : null,
                 'assignedAdvisorName' => $firstAssignment?->advisor?->name ?? 'Sin Asignar',
                 'portfolioId' => $firstAccount ? (string) $firstAccount->portfolio_id : null,
@@ -223,7 +243,7 @@ class ClientController extends Controller
                         'accountNumber' => $acc->account_number,
                         'portfolioId' => (string) $acc->portfolio_id,
                         'portfolioName' => $acc->portfolio?->name,
-                        'entity' => $acc->portfolio?->entity?->name,
+                        'entity' => $acc->entity_name_raw ?? $acc->portfolio?->entity?->name,
                         'product' => $acc->product,
                         'subProduct' => $acc->sub_product,
                         'vintage' => $acc->vintage,
@@ -245,8 +265,9 @@ class ClientController extends Controller
                     return [
                         'id' => (string) $int->id,
                         'dateTime' => $int->managed_at?->toIso8601String(),
-                        'advisorId' => (string) $int->advisor_id,
-                        'advisorName' => $int->advisor?->name ?? $int->advisor_name_raw,
+                        'advisorId' => $int->advisor_id ? (string) $int->advisor_id : null,
+                        'advisorName' => $int->advisor?->name ?? $int->advisor_name_raw ?? 'Sin asesor en origen',
+                        'portfolioCodeRaw' => $int->portfolio_code_raw,
                         'channel' => $int->channel,
                         'contactType' => $int->contactResult?->group?->code ?? 'CD',
                         'typification' => $int->contactResult?->name ?? $int->result_type_raw,

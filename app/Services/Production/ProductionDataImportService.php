@@ -27,6 +27,50 @@ class ProductionDataImportService
 {
     public const LOCK_KEY = 'escall:production-data-import:lock';
 
+    /** @var array<string, array{0: int, 1: string, 2: string, 3: bool}> 17 tipificaciones oficiales de Escall-Production */
+    public const OFFICIAL_PALETA = [
+        'CAN' => [1, 'CANCELACION TOTAL', 'CD', false],
+        'PPC' => [2, 'CANCELACION TOTAL', 'CD', true],
+        'PPM' => [3, 'ACUERDO EN CUOTAS', 'CD', true],
+        'PAR' => [4, 'A CUENTA EN BASE A ACUERDO', 'CD', true],
+        'RPP' => [5, 'SEGUIMIENTO A UN PAGO VIGENTE', 'CD', false],
+        'TAT' => [6, 'FUTURO PAGO SIN CONFIRMAR', 'CD', true],
+        'VLL' => [7, 'SOLICITA VOLVER A LLAMAR', 'CD', false],
+        'REC' => [8, 'RECLAMO', 'CD', false],
+        'REN' => [9, 'RENUENTE', 'CD', false],
+        'MCT' => [10, 'FAMILIAR O TERCERO', 'CI', false],
+        'FAL' => [11, 'FALLECIDO', 'CI', false],
+        'NTT' => [12, 'SIN IDENTIFICAR SI ES TITULAR O TERCERO', 'CI', false],
+        'HOM' => [13, 'HOMONIMIA', 'IL', false],
+        'DES' => [14, 'DESCONOCIDO', 'IL', false],
+        'GRB' => [15, 'CASILLA DE VOZ', 'NC', false],
+        'ILC' => [16, 'NRO. INCORRECTO, NO EXISTE, SUSPENDIDO O FUERA DE SERVICIO', 'IL', false],
+        'NOC' => [17, 'SIN EXITO DE CONTACTABILIDAD', 'NC', false],
+    ];
+
+    /** @var array<string, string> 19 equivalencias historicas oficiales de Escall-Production */
+    public const OFFICIAL_ALIASES = [
+        'NO CONTESTA' => 'NOC',
+        'TITULAR SOLICITA VOLVER A LLAMAR' => 'VLL',
+        'NUMERO EQUIVOCADO' => 'ILC',
+        'ENCARGO EN DOMICILIO(PAPA, MAMA, HERMANOS, CONYUGUE)' => 'MCT',
+        'ENCARGO EN TERCEROS(OTROS FAMILIARES Y AMISTADOES)' => 'MCT',
+        'BUZON DE VOZ' => 'GRB',
+        'TITULAR NO QUIERE PAGAR' => 'REN',
+        'RECLAMO' => 'REC',
+        'FALLECIDO' => 'FAL',
+        'WHATSAPP - EQUVOCADO' => 'ILC',
+        'SEGUIMIENTO' => 'TAT',
+        'NEGOCIACION' => 'TAT',
+        'RECORDATORIO DE PAGO' => 'RPP',
+        'PROMESA DE PAGO' => 'TAT',
+        'ILOCALIZADO' => 'ILC',
+        'CANCELACION' => 'CAN',
+        'CONVENIO DE PAGO' => 'PPM',
+        'PAGO PARCIAL' => 'PAR',
+        'TITULAR REALIZA PROPUESTA DE PAGO' => 'TAT',
+    ];
+
     protected string $sourceConnName;
 
     protected string $targetConnName;
@@ -317,15 +361,16 @@ class ProductionDataImportService
      */
     public static function normalizeOfficialKey(string $value): string
     {
-        $clean = trim($value);
+        $clean = str_replace(["\xEF\xBB\xBF", "\xC2\xA0", "\u{200B}"], ['', ' ', ' '], $value);
+        $clean = trim($clean);
         if ($clean === '') {
             return '';
         }
 
         // Normalizar guiones tipográficos (en-dash, em-dash) a guion ASCII estándar
         $clean = str_replace(["\u{2013}", "\u{2014}", "\u{2212}"], '-', $clean);
-        $clean = preg_replace('/\s*-\s*/', ' - ', $clean) ?? $clean;
-        $clean = preg_replace('/\s+/', ' ', $clean) ?? $clean;
+        $clean = preg_replace('/\s*-\s*/u', ' - ', $clean) ?? $clean;
+        $clean = preg_replace('/\s+/u', ' ', $clean) ?? $clean;
 
         // Normalizar tildes comunes en español
         $clean = strtr(mb_strtoupper($clean, 'UTF-8'), [
@@ -337,6 +382,65 @@ class ProductionDataImportService
         ]);
 
         return trim($clean);
+    }
+
+    /**
+     * Nombres de campañas técnicas / multicartera del CRM que NUNCA representan
+     * una única cartera comercial (idéntico a OperationalReportDataService::isTechnicalCarteraName).
+     */
+    public static function isTechnicalCarteraName(?string $raw): bool
+    {
+        if ($raw === null) {
+            return true;
+        }
+        $norm = self::normalizeOfficialKey($raw);
+        if ($norm === '') {
+            return true;
+        }
+
+        return str_starts_with($norm, 'MULTI_')
+            || str_starts_with($norm, 'MULTI ')
+            || str_starts_with($norm, 'MULTICARTERA')
+            || str_starts_with($norm, 'CAMPANA_')
+            || str_starts_with($norm, 'CAMPAÑA_')
+            || in_array($norm, ['MULTI', 'TODAS', 'GENERAL', 'SIN CARTERA'], true);
+    }
+
+    /**
+     * Resuelve una cartera comercial explícita desde gestiones_sp.cartera,
+     * ignorando campañas técnicas (MULTI*, MULTICARTERA*, etc.) y aceptando variantes compactas.
+     */
+    protected function resolveExplicitCommercialPortfolioId(?string $rawCartera): ?int
+    {
+        if (self::isTechnicalCarteraName($rawCartera)) {
+            return null;
+        }
+
+        $norm = self::normalizeOfficialKey((string) $rawCartera);
+        if ($norm === '') {
+            return null;
+        }
+
+        if (isset($this->portfolioLookup[$norm])) {
+            return $this->portfolioLookup[$norm];
+        }
+
+        $compact = str_replace(' ', '', $norm);
+
+        return $this->portfolioLookup[$compact] ?? null;
+    }
+
+    /**
+     * Registra una cartera comercial y su variante compacta (ej. "KP INVEST" <-> "KPINVEST").
+     */
+    protected function registerPortfolioLookup(string $rawName, int $portfolioId): void
+    {
+        $norm = self::normalizeOfficialKey($rawName);
+        if ($norm === '' || self::isTechnicalCarteraName($norm)) {
+            return;
+        }
+        $this->portfolioLookup[$norm] = $portfolioId;
+        $this->portfolioLookup[str_replace(' ', '', $norm)] = $portfolioId;
     }
 
     protected function inspectConnectionIdentity(Connection $conn): array
@@ -395,8 +499,8 @@ class ProductionDataImportService
             }
 
             $this->carteraMap[(int) $c->id] = $portfolioId;
-            $this->portfolioLookup[self::normalizeOfficialKey($name)] = $portfolioId;
-            $this->portfolioLookup[self::normalizeOfficialKey($code)] = $portfolioId;
+            $this->registerPortfolioLookup($name, $portfolioId);
+            $this->registerPortfolioLookup($code, $portfolioId);
             $stats['catalogs']['portfolios']++;
         }
 
@@ -422,17 +526,17 @@ class ProductionDataImportService
                         ]);
                     }
                 }
-                $this->portfolioLookup[self::normalizeOfficialKey($aliasRaw)] = $portfolioId;
+                $this->registerPortfolioLookup($aliasRaw, $portfolioId);
                 $stats['catalogs']['portfolio_aliases']++;
             }
         }
 
         foreach ($this->targetDb()->table('portfolios')->get() as $p) {
-            $this->portfolioLookup[self::normalizeOfficialKey((string) $p->name)] = (int) $p->id;
-            $this->portfolioLookup[self::normalizeOfficialKey((string) $p->code)] = (int) $p->id;
+            $this->registerPortfolioLookup((string) $p->name, (int) $p->id);
+            $this->registerPortfolioLookup((string) $p->code, (int) $p->id);
         }
         foreach ($this->targetDb()->table('portfolio_aliases')->get() as $pa) {
-            $this->portfolioLookup[self::normalizeOfficialKey((string) $pa->alias_raw)] = (int) $pa->portfolio_id;
+            $this->registerPortfolioLookup((string) $pa->alias_raw, (int) $pa->portfolio_id);
         }
 
         if (Schema::connection($this->sourceConnName)->hasTable('asignacion_versiones')) {
@@ -512,6 +616,67 @@ class ProductionDataImportService
         foreach ($this->targetDb()->table('contact_result_aliases')->get() as $cra) {
             if (isset($crById[(int) $cra->contact_result_id])) {
                 $this->tipificacionLookup[self::normalizeOfficialKey((string) $cra->alias_raw)] = $crById[(int) $cra->contact_result_id];
+            }
+        }
+
+        // Registrar las 17 tipificaciones oficiales de Escall-Production (PALETA) y sus 19 equivalencias (ALIAS)
+        $paletaEntries = [];
+        foreach (self::OFFICIAL_PALETA as $pCode => $pMeta) {
+            [$weight, $pDesc, $pGroupCode, $pPromise] = $pMeta;
+            $groupId = $groupMap[$pGroupCode] ?? ($groupMap['NC'] ?? array_values($groupMap)[0] ?? null);
+            $existing = $this->targetDb()->table('contact_results')
+                ->where('code', $pCode)
+                ->first();
+
+            if ($existing) {
+                $rid = (int) $existing->id;
+                $pPromise = $pPromise || (bool) $existing->generates_promise;
+            } elseif ($dryRun || $groupId === null) {
+                $rid = -1000 - $weight;
+            } else {
+                // Evitar colisión en columna unique(name) si ya existe una descripción igual con otro código
+                $nameToInsert = $this->targetDb()->table('contact_results')->where('name', $pDesc)->exists()
+                    ? "{$pCode} - {$pDesc}"
+                    : $pDesc;
+                $rid = (int) $this->targetDb()->table('contact_results')->insertGetId([
+                    'contact_group_id' => $groupId,
+                    'code' => $pCode,
+                    'name' => $nameToInsert,
+                    'is_effective_contact' => $pGroupCode === 'CD',
+                    'generates_promise' => $pPromise,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            }
+
+            $entry = ['id' => $rid, 'generates_promise' => $pPromise];
+            $paletaEntries[$pCode] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey($pCode)] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey("{$pCode} - {$pDesc}")] = $entry;
+            if (! isset($this->tipificacionLookup[self::normalizeOfficialKey($pDesc)])) {
+                $this->tipificacionLookup[self::normalizeOfficialKey($pDesc)] = $entry;
+            }
+        }
+
+        foreach (self::OFFICIAL_ALIASES as $aliasText => $targetCode) {
+            if (! isset($paletaEntries[$targetCode])) {
+                continue;
+            }
+            $entry = $paletaEntries[$targetCode];
+            $this->tipificacionLookup[self::normalizeOfficialKey($aliasText)] = $entry;
+            if (! $dryRun && $entry['id'] > 0) {
+                $exists = $this->targetDb()->table('contact_result_aliases')
+                    ->where('contact_result_id', $entry['id'])
+                    ->where('alias_raw', $aliasText)
+                    ->exists();
+                if (! $exists) {
+                    $this->targetDb()->table('contact_result_aliases')->insert([
+                        'contact_result_id' => $entry['id'],
+                        'alias_raw' => $aliasText,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                }
             }
         }
 
@@ -846,6 +1011,28 @@ class ProductionDataImportService
         $isDateFiltered = $from !== null || $to !== null;
         $canAdvanceGlobalCursor = ! $isDateFiltered && $fromId === null;
         $stats['cursor_advanced'][$cursorKey] = false;
+        $stats['historical_clients_created'] = 0;
+
+        // Cargar únicamente la lista pequeña de meses históricos con asignaciones activas (cero carga masiva en RAM)
+        $allHistoricalMonths = [];
+        $latestActivePeriod = '';
+        if (Schema::connection($this->sourceConnName)->hasTable('asignacion_versiones')) {
+            $activePeriods = $this->sourceDb()
+                ->table('asignacion_versiones')
+                ->where('is_active', 1)
+                ->select('periodo')
+                ->distinct()
+                ->orderBy('periodo')
+                ->pluck('periodo');
+
+            foreach ($activePeriods as $per) {
+                $monthStr = substr((string) $per, 0, 7).'-01';
+                $allHistoricalMonths[$monthStr] = true;
+                if ($monthStr > $latestActivePeriod) {
+                    $latestActivePeriod = $monthStr;
+                }
+            }
+        }
 
         $lastId = $fromId !== null
             ? max(0, $fromId - 1)
@@ -877,7 +1064,7 @@ class ProductionDataImportService
                 break;
             }
 
-            // Precarga en bloque por lote (optimizado para ~134,701 gestiones)
+            // Precarga en bloque por lote (optimizado para ~142,822 gestiones sin cargar histórico global en memoria)
             $docs = $rows->pluck('documento')
                 ->map(fn ($d) => trim((string) ($d ?? '')))
                 ->filter()
@@ -893,6 +1080,34 @@ class ProductionDataImportService
                     ->map(fn ($id) => (int) $id)
                     ->all();
 
+            // Consulta indexada por lote de pertenencia comercial (documento -> cartera_id y periodo) en Escall-Production
+            /** @var array<string, array<int, bool>> $docAllPortfolios */
+            $docAllPortfolios = [];
+            /** @var array<string, array<string, array<int, bool>>> $docMonthPortfolios */
+            $docMonthPortfolios = [];
+
+            if (! empty($docs) && Schema::connection($this->sourceConnName)->hasTable('asignaciones')) {
+                $asigHistory = $this->sourceDb()
+                    ->table('asignaciones as a')
+                    ->join('asignacion_versiones as v', 'v.id', '=', 'a.version_id')
+                    ->where('v.is_active', 1)
+                    ->whereIn('a.documento', $docs)
+                    ->select(['a.documento', 'a.periodo', 'a.cartera_id'])
+                    ->distinct()
+                    ->get();
+
+                foreach ($asigHistory as $ah) {
+                    $d = trim((string) $ah->documento);
+                    $pid = $this->carteraMap[(int) $ah->cartera_id] ?? null;
+                    if ($d === '' || $pid === null) {
+                        continue;
+                    }
+                    $month = substr((string) $ah->periodo, 0, 7).'-01';
+                    $docAllPortfolios[$d][$pid] = true;
+                    $docMonthPortfolios[$d][$month][$pid] = true;
+                }
+            }
+
             $fingerprints = $rows->map(fn ($r) => hash('sha256', "escarperu_production:gestiones_sp:{$r->id}"))->all();
             $existingByFp = $this->targetDb()->table('interactions')
                 ->whereIn('source_fingerprint', $fingerprints)
@@ -903,7 +1118,21 @@ class ProductionDataImportService
             $batchRejections = [];
             $now = Carbon::now('America/Lima')->toDateTimeString();
 
-            $processor = function () use ($rows, $clientIdByDoc, $existingByFp, $dryRun, $now, &$stats, &$batchRejections, &$lastId, &$processed): void {
+            $processor = function () use (
+                $rows,
+                &$clientIdByDoc,
+                $docAllPortfolios,
+                $docMonthPortfolios,
+                $allHistoricalMonths,
+                $latestActivePeriod,
+                $existingByFp,
+                $dryRun,
+                $now,
+                &$stats,
+                &$batchRejections,
+                &$lastId,
+                &$processed
+            ): void {
                 foreach ($rows as $row) {
                     $lastId = (int) $row->id;
                     $processed++;
@@ -924,9 +1153,49 @@ class ProductionDataImportService
                         continue;
                     }
 
-                    $portfolioId = $this->portfolioLookup[self::normalizeOfficialKey($carteraRaw)] ?? null;
-                    if ($portfolioId === null) {
+                    // Resolución de cartera comercial siguiendo estrictamente OperationalReportDataService + CarteraResolver
+                    $eventMonth = substr((string) $row->fecha_gestion, 0, 7).'-01';
+                    $explicitPid = $this->resolveExplicitCommercialPortfolioId($carteraRaw);
+                    $docPortfolios = $docAllPortfolios[$doc] ?? [];
+                    $portfolioId = null;
+
+                    if ($explicitPid !== null) {
+                        // Nunca mezclar KP INVEST, TEC CENTER y EXPERTIS: si el documento es exclusivo de otra cartera, rechazar
+                        if (count($docPortfolios) === 1 && ! isset($docPortfolios[$explicitPid])) {
+                            $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'CONTRADICTORY_PORTFOLIO', 'Cartera explicita contradice la cartera comercial exclusiva del documento.');
+                            continue;
+                        }
+                        $portfolioId = $explicitPid;
+                    } elseif (! self::isTechnicalCarteraName($carteraRaw)) {
+                        // Cartera no técnica desconocida (sin alias registrado)
                         $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'UNMAPPED_PORTFOLIO', 'Cartera de origen sin mapeo valido.');
+                        continue;
+                    } elseif (count($docPortfolios) === 1) {
+                        // Campaña técnica (MULTI/MULTICARTERA) en documento inequívocamente exclusivo de una cartera comercial
+                        $portfolioId = (int) array_key_first($docPortfolios);
+                    } elseif (count($docPortfolios) > 1) {
+                        // Documento compartido entre múltiples carteras: resolver por mes histórico exacto (sin mezcla arbitraria)
+                        $ownersInMonth = $docMonthPortfolios[$doc][$eventMonth] ?? [];
+                        if (count($ownersInMonth) === 1) {
+                            $portfolioId = (int) array_key_first($ownersInMonth);
+                        } elseif (count($ownersInMonth) > 1) {
+                            $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'AMBIGUOUS_SHARED_PORTFOLIO', 'Documento compartido por multiples carteras en el mismo mes con campana tecnica.');
+                            continue;
+                        } elseif (isset($allHistoricalMonths[$eventMonth])) {
+                            $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'AMBIGUOUS_HISTORICAL_MONTH', 'Mes historico con asignaciones activas sin pertenencia univoca del documento.');
+                            continue;
+                        } else {
+                            $latestOwners = $latestActivePeriod !== '' ? ($docMonthPortfolios[$doc][$latestActivePeriod] ?? []) : [];
+                            if (count($latestOwners) === 1) {
+                                $portfolioId = (int) array_key_first($latestOwners);
+                            } else {
+                                $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'AMBIGUOUS_SHARED_PORTFOLIO', 'Documento compartido sin cartera univoca determinable.');
+                                continue;
+                            }
+                        }
+                    } else {
+                        // Documento sin asignaciones y con campaña técnica / sin cartera explícita
+                        $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'UNMAPPED_PORTFOLIO_NO_ASSIGNMENT', 'Campana tecnica sin cartera explicita ni asignacion para el documento.');
                         continue;
                     }
 
@@ -938,6 +1207,33 @@ class ProductionDataImportService
 
                     $fingerprint = hash('sha256', "escarperu_production:gestiones_sp:{$row->id}");
                     $clientId = $clientIdByDoc[$doc] ?? null;
+
+                    // Cliente histórico (solo existe en gestiones_sp con identidad respaldada por origen):
+                    // incorporar en clients SIN inventar cuentas, saldos ni asignaciones.
+                    if ($clientId === null && ! $dryRun) {
+                        $docType = strlen($doc) === 11 ? 'RUC' : (strlen($doc) === 8 ? 'DNI' : 'DOC');
+                        $histName = trim((string) ($row->nombre ?? '')) ?: 'TITULAR HISTORICO';
+                        $existingHist = $this->targetDb()->table('clients')
+                            ->where('document_type', $docType)
+                            ->where('document_number', $doc)
+                            ->first();
+                        if ($existingHist) {
+                            $clientId = (int) $existingHist->id;
+                        } else {
+                            $clientId = (int) $this->targetDb()->table('clients')->insertGetId([
+                                'document_type' => $docType,
+                                'document_number' => $doc,
+                                'full_name' => mb_substr($histName, 0, 200),
+                                'phone' => $phone,
+                                'is_demo' => false,
+                                'created_at' => $now,
+                                'updated_at' => $now,
+                            ]);
+                            $stats['historical_clients_created']++;
+                        }
+                        $clientIdByDoc[$doc] = $clientId;
+                    }
+
                     $advisorId = $this->resolveAdvisorFromExtraFields($row->extra_fields ?? null);
 
                     $commitmentDate = ! empty($row->fecha_pago) ? Carbon::parse((string) $row->fecha_pago)->toDateString() : null;

@@ -459,4 +459,139 @@ class ProductionDataImportTest extends TestCase
             $this->app['env'] = $originalEnv;
         }
     }
+
+    public function test_technical_campaigns_exclusive_shared_historical_clients_and_commercial_isolation(): void
+    {
+        $src = DB::connection('prod_etl_setup');
+
+        // Agregar KP INVEST (id=2) y TEC CENTER (id=3)
+        $src->table('carteras')->insert([
+            ['id' => 2, 'nombre' => 'KP INVEST', 'activo' => 1],
+            ['id' => 3, 'nombre' => 'TEC CENTER', 'activo' => 1],
+        ]);
+
+        // Versiones activas por mes para pruebas de aislamiento temporal
+        $src->table('asignacion_versiones')->insert([
+            ['id' => 20, 'cartera_id' => 2, 'periodo' => '2026-11-01', 'version_number' => 1, 'is_active' => 1],
+            ['id' => 21, 'cartera_id' => 3, 'periodo' => '2026-12-01', 'version_number' => 1, 'is_active' => 1],
+            ['id' => 22, 'cartera_id' => 2, 'periodo' => '2027-01-01', 'version_number' => 1, 'is_active' => 1],
+            ['id' => 23, 'cartera_id' => 3, 'periodo' => '2027-01-01', 'version_number' => 1, 'is_active' => 1],
+        ]);
+
+        // Documento compartido '70001122': solo KP INVEST en 2026-11, solo TEC CENTER en 2026-12, AMBAS en 2027-01
+        $src->table('asignaciones')->insert([
+            [
+                'id' => 70, 'cartera_id' => 2, 'version_id' => 20, 'periodo' => '2026-11-01',
+                'codigo' => 'KP-01', 'documento' => '70001122', 'nombre_cliente' => 'COMPARTIDO TEST',
+                'entidad' => 'BANCO A', 'deuda_capital' => 1000, 'deuda_total' => 1200, 'estado_pago' => 'PENDIENTE',
+            ],
+            [
+                'id' => 71, 'cartera_id' => 3, 'version_id' => 21, 'periodo' => '2026-12-01',
+                'codigo' => 'TC-01', 'documento' => '70001122', 'nombre_cliente' => 'COMPARTIDO TEST',
+                'entidad' => 'BANCO B', 'deuda_capital' => 800, 'deuda_total' => 950, 'estado_pago' => 'PENDIENTE',
+            ],
+            [
+                'id' => 72, 'cartera_id' => 2, 'version_id' => 22, 'periodo' => '2027-01-01',
+                'codigo' => 'KP-02', 'documento' => '70001122', 'nombre_cliente' => 'COMPARTIDO TEST',
+                'entidad' => 'BANCO A', 'deuda_capital' => 1000, 'deuda_total' => 1200, 'estado_pago' => 'PENDIENTE',
+            ],
+            [
+                'id' => 73, 'cartera_id' => 3, 'version_id' => 23, 'periodo' => '2027-01-01',
+                'codigo' => 'TC-02', 'documento' => '70001122', 'nombre_cliente' => 'COMPARTIDO TEST',
+                'entidad' => 'BANCO B', 'deuda_capital' => 800, 'deuda_total' => 950, 'estado_pago' => 'PENDIENTE',
+            ],
+        ]);
+
+        // Gestiones de prueba:
+        // 301: campaña técnica MULTI_DICIEMBRE_2026 en cliente exclusivo '00412345' (EXPERTIS) -> debe resolverse a EXPERTIS
+        // 302: cartera contradictoria 'KP INVEST' en cliente exclusivo '00412345' (EXPERTIS) -> debe rechazarse (CONTRADICTORY_PORTFOLIO)
+        // 303: campaña MULTICARTERA en compartido '70001122' mes 2026-11 -> debe resolverse a KP INVEST
+        // 304: campaña MULTI en compartido '70001122' mes 2026-12 -> debe resolverse a TEC CENTER
+        // 305: campaña MULTI en compartido '70001122' mes 2027-01 (ambas activas) -> debe rechazarse (AMBIGUOUS_SHARED_PORTFOLIO)
+        // 306: cliente histórico sin asignaciones '00889900' con cartera explícita 'EXPERTIS' y tipificación oficial 'PROMESA DE PAGO' -> crea cliente histórico sin cuentas
+        // 307: cliente sin asignaciones '00889901' con campaña técnica 'MULTICARTERA' -> rechazado (UNMAPPED_PORTFOLIO_NO_ASSIGNMENT)
+        $src->table('gestiones_sp')->insert([
+            [
+                'id' => 301, 'fecha_gestion' => '2026-12-07 14:00:00', 'documento' => '00412345',
+                'telefono' => '999888777', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'TITULAR SOLICITA VOLVER A LLAMAR',
+                'observacion' => 'Campaña técnica exclusivo', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'TITULAR CEROS', 'cartera' => 'MULTI_DICIEMBRE_2026',
+            ],
+            [
+                'id' => 302, 'fecha_gestion' => '2026-12-07 14:05:00', 'documento' => '00412345',
+                'telefono' => '999888777', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'NO CONTESTA',
+                'observacion' => 'Cartera contradictoria', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'TITULAR CEROS', 'cartera' => 'KP INVEST',
+            ],
+            [
+                'id' => 303, 'fecha_gestion' => '2026-11-15 10:00:00', 'documento' => '70001122',
+                'telefono' => '988776655', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'NOC',
+                'observacion' => 'Mes exclusivo KP', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'COMPARTIDO TEST', 'cartera' => 'MULTICARTERA',
+            ],
+            [
+                'id' => 304, 'fecha_gestion' => '2026-12-15 10:00:00', 'documento' => '70001122',
+                'telefono' => '988776655', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'VLL',
+                'observacion' => 'Mes exclusivo TEC', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'COMPARTIDO TEST', 'cartera' => 'MULTI',
+            ],
+            [
+                'id' => 305, 'fecha_gestion' => '2027-01-10 10:00:00', 'documento' => '70001122',
+                'telefono' => '988776655', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'VLL',
+                'observacion' => 'Mes ambiguo KP+TEC', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'COMPARTIDO TEST', 'cartera' => 'MULTI',
+            ],
+            [
+                'id' => 306, 'fecha_gestion' => '2026-12-07 15:00:00', 'documento' => '00889900',
+                'telefono' => '911223344', 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'PROMESA DE PAGO',
+                'observacion' => 'Solo en gestiones_sp', 'fecha_pago' => '2026-12-20', 'monto_pago' => 350.00,
+                'nombre' => 'CLIENTE HISTORICO SOLO GESTION', 'cartera' => 'EXPERTIS',
+            ],
+            [
+                'id' => 307, 'fecha_gestion' => '2026-12-07 15:10:00', 'documento' => '00889901',
+                'telefono' => '911223345', 'status' => 'NO CONTACTO', 'tipificacion' => 'NO CONTESTA',
+                'observacion' => 'Sin asignacion y multicartera', 'fecha_pago' => null, 'monto_pago' => null,
+                'nombre' => 'SIN CARTERA DETERMINABLE', 'cartera' => 'MULTICARTERA',
+            ],
+        ]);
+
+        // Importar clientes y luego gestiones (y probar reprocesamiento idempotente con --reset-cursor)
+        $this->artisan('escall:import-production', ['--only' => 'all', '--batch' => 100])->assertExitCode(0);
+        $this->artisan('escall:import-production', ['--only' => 'interactions', '--batch' => 100, '--reset-cursor' => true])->assertExitCode(0);
+
+        $expertisId = (int) DB::table('portfolios')->where('name', 'EXPERTIS')->value('id');
+        $kpId = (int) DB::table('portfolios')->where('name', 'KP INVEST')->value('id');
+        $tecId = (int) DB::table('portfolios')->where('name', 'TEC CENTER')->value('id');
+
+        // 301: campaña técnica conservada en portfolio_code_raw y resuelta a EXPERTIS
+        $i301 = DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:301'))->first();
+        $this->assertNotNull($i301);
+        $this->assertSame($expertisId, (int) $i301->portfolio_id);
+        $this->assertSame('MULTI_DICIEMBRE_2026', $i301->portfolio_code_raw);
+
+        // 302: cartera contradictoria rechazada
+        $this->assertNull(DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:302'))->first());
+        $this->assertDatabaseHas('production_import_rejections', ['source_id' => '302', 'reason_code' => 'CONTRADICTORY_PORTFOLIO']);
+
+        // 303 -> KP INVEST, 304 -> TEC CENTER, 305 -> AMBIGUOUS_SHARED_PORTFOLIO
+        $i303 = DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:303'))->first();
+        $i304 = DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:304'))->first();
+        $this->assertSame($kpId, (int) $i303->portfolio_id);
+        $this->assertSame('MULTICARTERA', $i303->portfolio_code_raw);
+        $this->assertSame($tecId, (int) $i304->portfolio_id);
+        $this->assertNull(DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:305'))->first());
+        $this->assertDatabaseHas('production_import_rejections', ['source_id' => '305', 'reason_code' => 'AMBIGUOUS_SHARED_PORTFOLIO']);
+
+        // 306 -> cliente histórico creado sin cuentas ni asignaciones inventadas
+        $histClient = DB::table('clients')->where('document_number', '00889900')->first();
+        $this->assertNotNull($histClient);
+        $this->assertSame(0, (int) $histClient->is_demo);
+        $this->assertSame(0, DB::table('client_accounts')->where('client_id', $histClient->id)->count());
+        $i306 = DB::table('interactions')->where('source_fingerprint', hash('sha256', 'escarperu_production:gestiones_sp:306'))->first();
+        $this->assertNotNull($i306);
+        $this->assertSame((int) $histClient->id, (int) $i306->client_id);
+
+        // 307 -> rechazado sin cartera ni asignación
+        $this->assertDatabaseHas('production_import_rejections', ['source_id' => '307', 'reason_code' => 'UNMAPPED_PORTFOLIO_NO_ASSIGNMENT']);
+    }
 }
