@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\AdminIntegrationController;
 use App\Http\Controllers\Api\AdminParameterController;
 use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AdvisorPerformanceController;
@@ -139,5 +140,21 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/templates', [DocumentController::class, 'storeTemplate']);
         Route::put('/templates/{id}', [DocumentController::class, 'updateTemplate']);
         Route::get('/templates/{id}/versions', [DocumentController::class, 'templateVersions']);
+
+        // Administración de integraciones API externas y operativas (solo Administrador, rate-limited)
+        Route::prefix('integrations')->middleware('throttle:30,1')->group(function () {
+            Route::get('/', [AdminIntegrationController::class, 'index']);
+            Route::post('/ilovepdf/convert-test', [AdminIntegrationController::class, 'convertTestDocument'])
+                ->middleware('throttle:10,1');
+            Route::post('/brevo/send-test', [AdminIntegrationController::class, 'sendTestEmail'])
+                ->middleware('throttle:10,1');
+            Route::get('/{provider}', [AdminIntegrationController::class, 'show']);
+            Route::put('/{provider}', [AdminIntegrationController::class, 'update']);
+            Route::patch('/{provider}/status', [AdminIntegrationController::class, 'updateStatus']);
+            Route::post('/{provider}/test', [AdminIntegrationController::class, 'test'])
+                ->middleware('throttle:15,1');
+            Route::get('/{provider}/audit', [AdminIntegrationController::class, 'audit']);
+            Route::delete('/{provider}/credentials', [AdminIntegrationController::class, 'deleteCredentials']);
+        });
     });
 });

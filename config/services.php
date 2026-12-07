@@ -40,8 +40,18 @@ return [
         'start_url' => env('ILOVEPDF_START_URL', 'https://api.ilovepdf.com/v1/start/officepdf'),
         'public_key' => env('ILOVEPDF_PUBLIC_KEY'),
         'secret_key' => env('ILOVEPDF_SECRET_KEY'),
+        'locked_by_server' => filter_var(env('ILOVEPDF_LOCKED_BY_SERVER', false), FILTER_VALIDATE_BOOLEAN),
         'timeout' => (int) env('ILOVEPDF_TIMEOUT', 45),
         'max_file_bytes' => (int) env('ILOVEPDF_MAX_FILE_BYTES', 15 * 1024 * 1024),
+    ],
+
+    'brevo' => [
+        'api_url' => env('BREVO_API_URL', 'https://api.brevo.com/v3'),
+        'api_key' => env('BREVO_API_KEY'),
+        'sender_name' => env('BREVO_SENDER_NAME', 'ESCALL Control'),
+        'sender_email' => env('BREVO_SENDER_EMAIL'),
+        'locked_by_server' => filter_var(env('BREVO_LOCKED_BY_SERVER', false), FILTER_VALIDATE_BOOLEAN),
+        'timeout' => (int) env('BREVO_TIMEOUT', 20),
     ],
 
 ];

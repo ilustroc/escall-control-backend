@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Services\BrevoMailService;
 use App\Services\DatabaseGuard;
 use App\Services\ILovePdfService;
 use Illuminate\Http\JsonResponse;
@@ -11,7 +12,7 @@ use Throwable;
 
 class HealthController extends Controller
 {
-    public function __invoke(ILovePdfService $iLovePdf): JsonResponse
+    public function __invoke(ILovePdfService $iLovePdf, BrevoMailService $brevo): JsonResponse
     {
         $dbStatus = 'disconnected';
         $guardOk = false;
@@ -31,6 +32,7 @@ class HealthController extends Controller
             'databaseGuard' => $guardOk,
             'phpwordAvailable' => class_exists(\PhpOffice\PhpWord\PhpWord::class),
             'ilovepdfConfigured' => $iLovePdf->isConfigured(),
+            'brevoConfigured' => $brevo->isConfigured(),
             'timestamp' => now('America/Lima')->toIso8601String(),
         ]);
     }

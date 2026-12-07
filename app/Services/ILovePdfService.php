@@ -10,28 +10,103 @@ use RuntimeException;
 
 /**
  * Adaptador REST endurecido para iLovePDF API v1 (https://developer.ilovepdf.com/).
- * - Configuración centralizada en config/services.php (nunca en frontend).
- * - Valida dominio del servidor devuelto por iLovePDF (mitigación SSRF).
- * - Valida cabecera binaria %PDF- del resultado descargado.
- * - Evita conversiones duplicadas concurrentes mediante Cache::lock.
- * - Sanitiza mensajes de error sin exponer claves ni tokens.
+ * Resuelve credenciales dinámicamente mediante IntegrationConfigService (híbrido servidor/BD cifrada).
  */
 class ILovePdfService
 {
+    public function __construct(
+        protected IntegrationConfigService $integrationConfig
+    ) {}
+
     public function isConfigured(): bool
     {
-        return trim((string) config('services.ilovepdf.public_key', '')) !== ''
-            && trim((string) config('services.ilovepdf.secret_key', '')) !== '';
+        return $this->integrationConfig->hasAllRequiredCredentials('ilovepdf');
     }
 
-    /**
-     * Valida que el servidor asignado por iLovePDF pertenezca estrictamente a *.ilovepdf.com.
-     */
     public function isValidILovePdfServer(string $server): bool
     {
         $clean = strtolower(trim($server));
 
         return (bool) preg_match('/^[a-z0-9-]+(\.[a-z0-9-]+)*\.ilovepdf\.com$/', $clean);
+    }
+
+    /**
+     * Comprueba únicamente la autenticación contra POST /v1/auth sin consumir créditos de conversión.
+     *
+     * @return array{ok: bool, status_code: string, message: string, duration_ms: int}
+     */
+    public function testAuthentication(): array
+    {
+        if (! $this->isConfigured()) {
+            return [
+                'ok' => false,
+                'status_code' => 'UNCONFIGURED',
+                'message' => 'iLovePDF API no cuenta con credenciales configuradas.',
+                'duration_ms' => 0,
+            ];
+        }
+
+        if (! $this->integrationConfig->isProviderEnabled('ilovepdf')) {
+            return [
+                'ok' => false,
+                'status_code' => 'DISABLED',
+                'message' => 'La integración iLovePDF se encuentra desactivada.',
+                'duration_ms' => 0,
+            ];
+        }
+
+        $publicKey = (string) $this->integrationConfig->resolveCredential('ilovepdf', 'public_key');
+        $authUrl = (string) config('services.ilovepdf.auth_url', 'https://api.ilovepdf.com/v1/auth');
+        $timeout = min(20, (int) config('services.ilovepdf.timeout', 45));
+        $t0 = microtime(true);
+
+        try {
+            $resp = Http::timeout($timeout)->acceptJson()->post($authUrl, [
+                'public_key' => $publicKey,
+            ]);
+            $ms = (int) round((microtime(true) - $t0) * 1000);
+
+            if ($resp->status() === 429) {
+                return [
+                    'ok' => false,
+                    'status_code' => 'RATE_LIMITED',
+                    'message' => 'Límite de solicitudes de iLovePDF alcanzado (HTTP 429).',
+                    'duration_ms' => $ms,
+                ];
+            }
+
+            if ($resp->status() === 401 || $resp->status() === 403) {
+                return [
+                    'ok' => false,
+                    'status_code' => 'INVALID_CREDENTIALS',
+                    'message' => 'Credenciales rechazadas por iLovePDF API.',
+                    'duration_ms' => $ms,
+                ];
+            }
+
+            if (! $resp->successful() || ! is_string($resp->json('token'))) {
+                return [
+                    'ok' => false,
+                    'status_code' => 'HTTP_'.$resp->status(),
+                    'message' => 'Respuesta inesperada de iLovePDF API (HTTP '.$resp->status().').',
+                    'duration_ms' => $ms,
+                ];
+            }
+
+            return [
+                'ok' => true,
+                'status_code' => 'AUTHENTICATED',
+                'message' => 'Autenticación verificada correctamente con iLovePDF API.',
+                'duration_ms' => $ms,
+            ];
+        } catch (\Throwable) {
+            return [
+                'ok' => false,
+                'status_code' => 'CONNECTION_ERROR',
+                'message' => 'No se pudo conectar con iLovePDF API (error de red o tiempo de espera).',
+                'duration_ms' => (int) round((microtime(true) - $t0) * 1000),
+            ];
+        }
     }
 
     /**
@@ -43,9 +118,11 @@ class ILovePdfService
     public function convertOfficeToPdf(string $docxFullPath, string $outputStoragePath): array
     {
         if (! $this->isConfigured()) {
-            throw new RuntimeException(
-                'iLovePDF API sin configurar. Defina ILOVEPDF_PUBLIC_KEY e ILOVEPDF_SECRET_KEY en el servidor backend.'
-            );
+            throw new RuntimeException('iLovePDF API sin configurar.');
+        }
+
+        if (! $this->integrationConfig->isProviderEnabled('ilovepdf')) {
+            throw new RuntimeException('La integración iLovePDF se encuentra desactivada.');
         }
 
         if (! file_exists($docxFullPath) || ! is_readable($docxFullPath)) {
@@ -62,28 +139,27 @@ class ILovePdfService
         $lock = Cache::lock($lockKey, 90);
 
         if (! $lock->get()) {
-            throw new RuntimeException('Ya existe una conversión en curso para este documento. Espere unos segundos.');
+            throw new RuntimeException('Ya existe una conversión en curso para este documento.');
         }
 
+        $publicKey = (string) $this->integrationConfig->resolveCredential('ilovepdf', 'public_key');
         $timeout = (int) config('services.ilovepdf.timeout', 45);
         $startTime = microtime(true);
 
         try {
-            // 1. Autenticación (POST /v1/auth con public_key oficial)
             $authUrl = (string) config('services.ilovepdf.auth_url', 'https://api.ilovepdf.com/v1/auth');
             $authResp = Http::timeout(min(20, $timeout))->acceptJson()->post($authUrl, [
-                'public_key' => (string) config('services.ilovepdf.public_key'),
+                'public_key' => $publicKey,
             ]);
 
             if ($authResp->status() === 429) {
-                throw new RuntimeException('Límite de peticiones de iLovePDF alcanzado (HTTP 429). Intente nuevamente más tarde.');
+                throw new RuntimeException('Límite de peticiones de iLovePDF alcanzado (HTTP 429).');
             }
             if (! $authResp->successful() || ! is_string($authResp->json('token'))) {
                 throw new RuntimeException('Autenticación rechazada por iLovePDF API (HTTP '.$authResp->status().').');
             }
             $token = (string) $authResp->json('token');
 
-            // 2. Iniciar tarea officepdf
             $startUrl = (string) config('services.ilovepdf.start_url', 'https://api.ilovepdf.com/v1/start/officepdf');
             $startResp = Http::withToken($token)->timeout(min(20, $timeout))->acceptJson()->get($startUrl);
             if (! $startResp->successful()) {
@@ -96,21 +172,17 @@ class ILovePdfService
                 throw new RuntimeException('El servidor de conversión devuelto por iLovePDF no pasó la validación de seguridad.');
             }
 
-            // 3. Cargar archivo DOCX
             $uploadResp = Http::withToken($token)
                 ->timeout($timeout)
                 ->acceptJson()
                 ->attach('file', (string) file_get_contents($docxFullPath), basename($docxFullPath))
-                ->post("https://{$server}/v1/upload", [
-                    'task' => $taskId,
-                ]);
+                ->post("https://{$server}/v1/upload", ['task' => $taskId]);
 
             if (! $uploadResp->successful() || ! is_string($uploadResp->json('server_filename'))) {
                 throw new RuntimeException('Error al cargar el archivo DOCX a iLovePDF (HTTP '.$uploadResp->status().').');
             }
             $serverFilename = (string) $uploadResp->json('server_filename');
 
-            // 4. Procesar conversión Office -> PDF
             $processResp = Http::withToken($token)
                 ->timeout($timeout)
                 ->acceptJson()
@@ -129,7 +201,6 @@ class ILovePdfService
                 throw new RuntimeException('Error al procesar la conversión Office a PDF en iLovePDF (HTTP '.$processResp->status().').');
             }
 
-            // 5. Descargar PDF resultado y verificar cabecera binaria %PDF-
             $downloadResp = Http::withToken($token)
                 ->timeout($timeout)
                 ->get("https://{$server}/v1/download/{$taskId}");
@@ -162,8 +233,8 @@ class ILovePdfService
 
     protected function sanitizeMessage(string $message): string
     {
-        $publicKey = (string) config('services.ilovepdf.public_key', '');
-        $secretKey = (string) config('services.ilovepdf.secret_key', '');
+        $publicKey = (string) ($this->integrationConfig->resolveCredential('ilovepdf', 'public_key') ?? '');
+        $secretKey = (string) ($this->integrationConfig->resolveCredential('ilovepdf', 'secret_key') ?? '');
         $sanitized = $message;
         if ($publicKey !== '') {
             $sanitized = str_replace($publicKey, '[REDACTED]', $sanitized);
