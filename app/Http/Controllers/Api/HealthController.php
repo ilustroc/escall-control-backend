@@ -33,6 +33,8 @@ class HealthController extends Controller
             'phpwordAvailable' => class_exists(\PhpOffice\PhpWord\PhpWord::class),
             'ilovepdfConfigured' => $iLovePdf->isConfigured(),
             'brevoConfigured' => $brevo->isConfigured(),
+            'dataSource' => (string) config('escall.data_source', 'local'),
+            'syncSchedulerEnabled' => (bool) config('escall.sync_scheduler_enabled', false),
             'timestamp' => now('America/Lima')->toIso8601String(),
         ]);
     }

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\SyncCursor;
 use App\Models\SyncRun;
+use App\Services\Production\ProductionReadRepository;
 use App\Services\SpGestionesService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -15,7 +16,8 @@ use Symfony\Component\HttpFoundation\Response;
 class SyncController extends Controller
 {
     public function __construct(
-        protected SpGestionesService $syncService
+        protected SpGestionesService $syncService,
+        protected ProductionReadRepository $prodRead
     ) {}
 
     /**
@@ -23,6 +25,11 @@ class SyncController extends Controller
      */
     public function status(): JsonResponse
     {
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json([
+                'data' => $this->prodRead->getSyncStatus(),
+            ]);
+        }
         $cursor = SyncCursor::where('source_name', 'sp_gestiones')->first();
         $now = Carbon::now('America/Lima');
 
@@ -59,6 +66,13 @@ class SyncController extends Controller
      */
     public function runs(Request $request): JsonResponse
     {
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json($this->prodRead->getSyncRuns(
+                (int) $request->query('per_page', 15),
+                (int) $request->query('page', 1),
+                $request->query('status')
+            ));
+        }
         $query = SyncRun::with('cursor')->orderBy('started_at', 'desc');
 
         if ($status = $request->query('status')) {
@@ -108,6 +122,11 @@ class SyncController extends Controller
      */
     public function retry(Request $request): JsonResponse
     {
+        if ($this->prodRead->isProductionReadOnlyMode() && ! config('escall.sync_scheduler_enabled', false)) {
+            return response()->json([
+                'message' => 'La sincronización SP está gestionada exclusivamente por Escall-Production y deshabilitada en ESCALL Control.',
+            ], Response::HTTP_FORBIDDEN);
+        }
         $user = $request->user();
         if ($user->isAdvisor() || $user->role?->slug === 'supervisor') {
             return response()->json([

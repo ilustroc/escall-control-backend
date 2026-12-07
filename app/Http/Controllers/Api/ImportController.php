@@ -23,6 +23,11 @@ class ImportController extends Controller
      */
     public function importAssignments(Request $request): JsonResponse
     {
+        if (config('escall.data_source') === 'production_readonly' && ! config('escall.allow_operational_writes', false)) {
+            return response()->json([
+                'message' => 'La importación de asignaciones está deshabilitada en modo productivo de solo lectura.',
+            ], Response::HTTP_FORBIDDEN);
+        }
         $user = $request->user();
         if ($user->isAdvisor()) {
             return response()->json(['message' => 'Los asesores no tienen permisos para importar archivos.'], Response::HTTP_FORBIDDEN);
@@ -84,6 +89,11 @@ class ImportController extends Controller
      */
     public function importPayments(Request $request): JsonResponse
     {
+        if (config('escall.data_source') === 'production_readonly' && ! config('escall.allow_operational_writes', false)) {
+            return response()->json([
+                'message' => 'La importación de pagos está deshabilitada en modo productivo de solo lectura.',
+            ], Response::HTTP_FORBIDDEN);
+        }
         $user = $request->user();
         if ($user->isAdvisor()) {
             return response()->json(['message' => 'Los asesores no tienen permisos para importar archivos.'], Response::HTTP_FORBIDDEN);

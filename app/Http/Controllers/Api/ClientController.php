@@ -6,18 +6,26 @@ use App\Http\Controllers\Controller;
 use App\Models\Assignment;
 use App\Models\AssignmentPeriod;
 use App\Models\Client;
+use App\Services\Production\ProductionReadRepository;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 class ClientController extends Controller
 {
+    public function __construct(
+        protected ProductionReadRepository $prodRead
+    ) {}
+
     /**
      * Lista clientes con filtros, paginación y aislamiento estricto por asesor.
      */
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json($this->prodRead->listClients($request->query(), $user));
+        }
         $isAdvisor = $user->isAdvisor();
         // Los asesores no tienen cartera fija; solo filtrar por advisor_id si se especifica explícitamente en la consulta
         $advisorId = $isAdvisor ? null : $request->query('advisor_id');
@@ -135,6 +143,15 @@ class ClientController extends Controller
     public function show(Request $request, int|string $id): JsonResponse
     {
         $user = $request->user();
+
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            $detail = $this->prodRead->getClientDetail((string) $id, $user);
+            if (! $detail) {
+                return response()->json(['message' => 'Cliente no encontrado en asignación vigente.'], Response::HTTP_NOT_FOUND);
+            }
+
+            return response()->json(['data' => $detail]);
+        }
 
         $client = Client::with([
             'accounts.portfolio.entity',

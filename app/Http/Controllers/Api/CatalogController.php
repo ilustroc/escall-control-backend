@@ -7,16 +7,27 @@ use App\Models\Advisor;
 use App\Models\ContactGroup;
 use App\Models\ContactResult;
 use App\Models\Portfolio;
+use App\Services\Production\ProductionReadRepository;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class CatalogController extends Controller
 {
+    public function __construct(
+        protected ProductionReadRepository $prodRead
+    ) {}
+
     /**
      * Retorna las carteras activas y sus entidades bancarias.
      */
     public function carteras(Request $request): JsonResponse
     {
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json([
+                'data' => $this->prodRead->getCarteras(),
+                'meta' => ['source' => 'production_readonly'],
+            ]);
+        }
         $query = Portfolio::with('entity')->where('active', true);
         if ($type = $request->query('type')) {
             $query->where('type', $type);
@@ -77,6 +88,12 @@ class CatalogController extends Controller
      */
     public function tipificaciones(): JsonResponse
     {
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json([
+                'data' => $this->prodRead->getTipificaciones(),
+                'meta' => ['source' => 'production_readonly'],
+            ]);
+        }
         $groups = ContactGroup::with(['results' => function ($q) {
             $q->orderBy('id');
         }])->orderBy('display_order')->get();

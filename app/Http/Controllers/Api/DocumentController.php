@@ -171,6 +171,15 @@ class DocumentController extends Controller
 
         $template = DocumentTemplate::findOrFail($validated['templateId']);
         $format = $validated['format'] ?? 'DOCX';
+
+        if ($format === 'PDF'
+            && config('escall.data_source') === 'production_readonly'
+            && ! config('escall.allow_external_pii_transfer', false)
+        ) {
+            return response()->json([
+                'message' => 'El envío de documentos con información personal o financiera a iLovePDF está bloqueado hasta contar con autorización empresarial expresa (ESCALL_ALLOW_EXTERNAL_PII_TRANSFER).',
+            ], Response::HTTP_FORBIDDEN);
+        }
         $client = isset($validated['clientId'])
             ? Client::with('accounts.portfolio', 'accounts.assignments.advisor', 'payments')->find($validated['clientId'])
             : null;

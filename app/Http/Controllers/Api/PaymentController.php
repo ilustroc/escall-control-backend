@@ -224,6 +224,11 @@ class PaymentController extends Controller
      */
     public function reconcile(Request $request): JsonResponse
     {
+        if (config('escall.data_source') === 'production_readonly' && ! config('escall.allow_operational_writes', false)) {
+            return response()->json([
+                'message' => 'La conciliación sobre datos operativos está deshabilitada en modo productivo de solo lectura.',
+            ], Response::HTTP_FORBIDDEN);
+        }
         $validated = $request->validate([
             'payment_id' => 'required|exists:payments,id',
             'payment_promise_id' => 'required|exists:payment_promises,id',

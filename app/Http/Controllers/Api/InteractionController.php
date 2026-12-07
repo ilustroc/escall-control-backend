@@ -4,18 +4,26 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Interaction;
+use App\Services\Production\ProductionReadRepository;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class InteractionController extends Controller
 {
+    public function __construct(
+        protected ProductionReadRepository $prodRead
+    ) {}
+
     /**
      * Lista gestiones con filtros, paginación y aislamiento estricto por asesor.
      */
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($this->prodRead->isProductionReadOnlyMode()) {
+            return response()->json($this->prodRead->listInteractions($request->query(), $user));
+        }
         $isAdvisor = $user->isAdvisor();
         $advisorId = $isAdvisor ? $user->advisor_id : $request->query('advisor_id');
 
