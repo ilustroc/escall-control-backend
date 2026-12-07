@@ -2,11 +2,11 @@
 /**
  * ESCALL Control — Front Controller Laravel bajo /api para subdominio único en cPanel.
  *
- * Ubicación en servidor cPanel (usuario: escarperu):
+ * Ubicación real en servidor cPanel (usuario: escarperu):
  *   DocumentRoot del subdominio: /home/escarperu/control.escallperu.com/
  *   Este archivo se copia como:  /home/escarperu/control.escallperu.com/api-index.php
  *   El código fuente Laravel vive FUERA del DocumentRoot en:
- *     /home/escarperu/escall-control-backend/
+ *     /home/escarperu/apps/escall-control/backend
  */
 
 use Illuminate\Foundation\Application;
@@ -14,7 +14,7 @@ use Illuminate\Http\Request;
 
 define('LARAVEL_START', microtime(true));
 
-$backendPath = '/home/escarperu/escall-control-backend';
+$backendPath = '/home/escarperu/apps/escall-control/backend';
 
 if (file_exists($maintenance = $backendPath.'/storage/framework/maintenance.php')) {
     require $maintenance;

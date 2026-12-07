@@ -430,7 +430,7 @@ class ProductionDeploymentAdaptationTest extends TestCase
 
         $frontController = file_get_contents(base_path('deploy/cpanel/public_html_api_index.php'));
         $this->assertNotFalse($frontController);
-        $this->assertStringContainsString('/home/escarperu/escall-control-backend', $frontController);
+        $this->assertStringContainsString('/home/escarperu/apps/escall-control/backend', $frontController);
 
         // Verificar compatibilidad utf8mb4 / strict en config/database.php original
         $dbConfig = require base_path('config/database.php');

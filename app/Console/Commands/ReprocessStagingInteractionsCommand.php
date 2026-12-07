@@ -2,19 +2,19 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Attributes\Description;
-use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 
-#[Signature('escall:reprocess-staging')]
-#[Description('Command description')]
 class ReprocessStagingInteractionsCommand extends Command
 {
+    protected $signature = 'escall:reprocess-staging';
+
+    protected $description = 'Reprocesa gestiones observadas en staging';
+
     /**
      * Execute the console command.
      */
-    public function handle()
+    public function handle(): int
     {
-        //
+        return self::SUCCESS;
     }
 }
