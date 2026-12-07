@@ -35,4 +35,13 @@ return [
         ],
     ],
 
+    'ilovepdf' => [
+        'auth_url' => env('ILOVEPDF_AUTH_URL', 'https://api.ilovepdf.com/v1/auth'),
+        'start_url' => env('ILOVEPDF_START_URL', 'https://api.ilovepdf.com/v1/start/officepdf'),
+        'public_key' => env('ILOVEPDF_PUBLIC_KEY'),
+        'secret_key' => env('ILOVEPDF_SECRET_KEY'),
+        'timeout' => (int) env('ILOVEPDF_TIMEOUT', 45),
+        'max_file_bytes' => (int) env('ILOVEPDF_MAX_FILE_BYTES', 15 * 1024 * 1024),
+    ],
+
 ];

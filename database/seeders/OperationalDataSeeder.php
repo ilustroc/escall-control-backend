@@ -29,7 +29,8 @@ class OperationalDataSeeder extends Seeder
      */
     public function run(): void
     {
-        $now = Carbon::now('America/Lima');
+        // Fecha determinística dentro del periodo 202611 para reproducibilidad de fixtures y pruebas
+        $now = Carbon::create(2026, 11, 15, 12, 0, 0, 'America/Lima');
         $today = $now->toDateString();
 
         // 1. Periodo de asignación

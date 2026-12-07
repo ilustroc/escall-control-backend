@@ -7,6 +7,7 @@ use App\Models\Role;
 use App\Models\User;
 use App\Models\UserNotification;
 use App\Services\DatabaseGuard;
+use App\Services\ILovePdfService;
 use Database\Seeders\AdvisorAndUserSeeder;
 use Database\Seeders\IhmUniversitySeeder;
 use Database\Seeders\PortfolioSeeder;
@@ -214,5 +215,15 @@ class FullStackIntegrationTest extends TestCase
 
         $genPdf->assertStatus(503)
             ->assertJsonPath('data.status', 'Error');
+    }
+
+    public function test_ilovepdf_service_validates_official_server_domains_against_ssrf(): void
+    {
+        $service = app(ILovePdfService::class);
+        $this->assertTrue($service->isValidILovePdfServer('server12.ilovepdf.com'));
+        $this->assertTrue($service->isValidILovePdfServer('api.ilovepdf.com'));
+        $this->assertFalse($service->isValidILovePdfServer('127.0.0.1'));
+        $this->assertFalse($service->isValidILovePdfServer('evil.com/ilovepdf.com'));
+        $this->assertFalse($service->isValidILovePdfServer('ilovepdf.com.attacker.net'));
     }
 }
