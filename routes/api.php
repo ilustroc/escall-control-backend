@@ -8,8 +8,11 @@ use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CatalogController;
 use App\Http\Controllers\Api\ClientController;
 use App\Http\Controllers\Api\DashboardController;
+use App\Http\Controllers\Api\DocumentController;
+use App\Http\Controllers\Api\HealthController;
 use App\Http\Controllers\Api\ImportController;
 use App\Http\Controllers\Api\InteractionController;
+use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\PaymentPromiseController;
 use App\Http\Controllers\Api\ReportController;
@@ -26,9 +29,14 @@ use Illuminate\Support\Facades\Route;
 |
 */
 
-// Rutas públicas de autenticación
+// Salud técnica del servicio (sin datos sensibles)
+Route::get('/health', HealthController::class);
+
+// Rutas públicas de autenticación con límite de intentos
 Route::prefix('auth')->group(function () {
-    Route::post('/login', [AuthController::class, 'login'])->name('login');
+    Route::post('/login', [AuthController::class, 'login'])
+        ->middleware('throttle:15,1')
+        ->name('login');
 });
 
 // Rutas protegidas mediante autenticación Sanctum
@@ -87,7 +95,28 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Alertas operativas
     Route::get('/alerts', [AlertController::class, 'index']);
+    Route::get('/alerts/summary', [AlertController::class, 'summary']);
+    Route::get('/alerts/{id}', [AlertController::class, 'show']);
     Route::post('/alerts/{id}/ack', [AlertController::class, 'acknowledge']);
+
+    // Notificaciones persistentes
+    Route::prefix('notifications')->group(function () {
+        Route::get('/', [NotificationController::class, 'index']);
+        Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
+        Route::post('/read-all', [NotificationController::class, 'markAllRead']);
+        Route::post('/{id}/read', [NotificationController::class, 'markRead']);
+        Route::get('/preferences', [NotificationController::class, 'preferences']);
+        Route::put('/preferences', [NotificationController::class, 'updatePreferences']);
+    });
+
+    // Gestión documental (PHPWord + adaptador iLovePDF)
+    Route::prefix('documents')->group(function () {
+        Route::get('/', [DocumentController::class, 'listDocuments']);
+        Route::post('/preview', [DocumentController::class, 'preview']);
+        Route::post('/generate', [DocumentController::class, 'generate']);
+        Route::get('/{id}/status', [DocumentController::class, 'status']);
+        Route::get('/{id}/download', [DocumentController::class, 'download']);
+    });
 
     // Reportes ejecutivos y exportaciones
     Route::prefix('reports')->group(function () {
@@ -104,5 +133,11 @@ Route::middleware('auth:sanctum')->group(function () {
 
         Route::get('/parameters', [AdminParameterController::class, 'index']);
         Route::put('/parameters/{id}', [AdminParameterController::class, 'update']);
+
+        // Administración de plantillas Word
+        Route::get('/templates', [DocumentController::class, 'listTemplates']);
+        Route::post('/templates', [DocumentController::class, 'storeTemplate']);
+        Route::put('/templates/{id}', [DocumentController::class, 'updateTemplate']);
+        Route::get('/templates/{id}/versions', [DocumentController::class, 'templateVersions']);
     });
 });

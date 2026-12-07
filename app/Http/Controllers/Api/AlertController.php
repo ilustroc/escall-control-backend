@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\OperationalAlert;
+use App\Models\UserNotification;
 use App\Services\AlertService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -93,11 +94,69 @@ class AlertController extends Controller
             'acknowledged_at' => Carbon::now('America/Lima'),
         ]);
 
+        UserNotification::where('related_alert_id', $alert->id)
+            ->where('user_id', $user->id)
+            ->update([
+                'is_read' => true,
+                'read_at' => Carbon::now('America/Lima'),
+            ]);
+
         return response()->json([
             'message' => 'Alerta marcada como atendida.',
             'data' => [
                 'id' => (string) $alert->id,
                 'isAcknowledged' => true,
+            ],
+        ]);
+    }
+
+    public function show(int $id, Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $a = OperationalAlert::findOrFail($id);
+
+        if ($user->isAdvisor() && $a->advisor_id && $a->advisor_id !== $user->advisor_id) {
+            return response()->json(['message' => 'Acceso denegado.'], Response::HTTP_FORBIDDEN);
+        }
+
+        return response()->json([
+            'data' => [
+                'id' => (string) $a->id,
+                'code' => $a->code,
+                'title' => $a->title,
+                'description' => $a->description,
+                'severity' => $a->severity,
+                'category' => $a->category,
+                'count' => $a->count,
+                'targetRoute' => $a->target_route,
+                'isAcknowledged' => (bool) $a->is_acknowledged,
+                'acknowledgedAt' => $a->acknowledged_at?->toIso8601String(),
+                'advisorId' => (string) ($a->advisor_id ?? ''),
+                'createdAt' => $a->created_at?->toIso8601String(),
+            ],
+        ]);
+    }
+
+    public function summary(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $query = OperationalAlert::query();
+
+        if ($user->isAdvisor()) {
+            $query->where(function ($q) use ($user) {
+                $q->where('advisor_id', $user->advisor_id)
+                  ->orWhereNull('advisor_id');
+            });
+        }
+
+        $all = $query->get();
+
+        return response()->json([
+            'data' => [
+                'total' => $all->count(),
+                'active' => $all->where('is_acknowledged', false)->count(),
+                'acknowledged' => $all->where('is_acknowledged', true)->count(),
+                'critical' => $all->where('is_acknowledged', false)->whereIn('severity', ['critica', 'critical', 'Crítica'])->count(),
             ],
         ]);
     }

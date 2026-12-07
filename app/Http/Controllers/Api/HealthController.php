@@ -1,0 +1,37 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Services\DatabaseGuard;
+use App\Services\ILovePdfService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\DB;
+use Throwable;
+
+class HealthController extends Controller
+{
+    public function __invoke(ILovePdfService $iLovePdf): JsonResponse
+    {
+        $dbStatus = 'disconnected';
+        $guardOk = false;
+
+        try {
+            DB::connection()->getPdo();
+            DatabaseGuard::assertSafeDatabase();
+            $dbStatus = 'connected';
+            $guardOk = true;
+        } catch (Throwable) {
+            $dbStatus = 'error';
+        }
+
+        return response()->json([
+            'status' => $dbStatus === 'connected' ? 'ok' : 'degraded',
+            'database' => $dbStatus,
+            'databaseGuard' => $guardOk,
+            'phpwordAvailable' => class_exists(\PhpOffice\PhpWord\PhpWord::class),
+            'ilovepdfConfigured' => $iLovePdf->isConfigured(),
+            'timestamp' => now('America/Lima')->toIso8601String(),
+        ]);
+    }
+}

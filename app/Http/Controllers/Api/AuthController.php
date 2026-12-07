@@ -79,6 +79,43 @@ class AuthController extends Controller
      */
     protected function formatUser(User $user): array
     {
+        $roleName = strtolower((string) ($user->role?->name ?? 'asesor'));
+
+        $permissionsByRole = [
+            'administrador' => [
+                'Consultar clientes',
+                'Administrar usuarios',
+                'Configurar parámetros',
+                'Administrar plantillas',
+                'Importar archivos',
+                'Acceder al centro de control',
+                'Consultar rendimiento de asesores',
+                'Generar reportes',
+                'Gestionar alertas',
+                'Administrar integraciones',
+            ],
+            'supervisor' => [
+                'Consultar clientes',
+                'Administrar plantillas',
+                'Acceder al centro de control',
+                'Consultar rendimiento de asesores',
+                'Generar reportes',
+                'Gestionar alertas',
+            ],
+            'analista' => [
+                'Consultar clientes',
+                'Importar archivos',
+                'Acceder al centro de control',
+                'Consultar rendimiento de asesores',
+                'Generar reportes',
+                'Gestionar alertas',
+            ],
+            'asesor' => [
+                'Consultar clientes asignados',
+                'Gestionar alertas',
+            ],
+        ];
+
         return [
             'id' => (string) $user->id,
             'name' => $user->name,
@@ -88,6 +125,7 @@ class AuthController extends Controller
             'advisorId' => $user->advisor_id ? (string) $user->advisor_id : null,
             'advisorName' => $user->advisor?->name,
             'lastLogin' => $user->last_login_at?->toIso8601String(),
+            'permissions' => $permissionsByRole[$roleName] ?? $permissionsByRole['asesor'],
         ];
     }
 }
