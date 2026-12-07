@@ -2,12 +2,19 @@
 
 namespace Tests\Feature;
 
+use App\Models\Role;
+use App\Models\User;
 use App\Services\DatabaseGuard;
+use App\Services\Production\ProductionDataImportService;
 use Database\Seeders\ContactCatalogSeeder;
+use Database\Seeders\RoleSeeder;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use PDOException;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -296,5 +303,160 @@ class ProductionDataImportTest extends TestCase
         // Verificar que DatabaseGuard sigue bloqueando escrituras sobre production_readonly
         $this->expectException(RuntimeException::class);
         DatabaseGuard::assertReadOnlyQuery('DELETE FROM asignaciones', 'production_readonly');
+    }
+
+    public function test_long_identifiers_entity_name_and_decimal_20_6_precision_are_preserved_without_truncation(): void
+    {
+        $longEntity = str_repeat('ENTIDAD_FINANCIERA_PERU_', 8).'SA'; // 194 chars (> 150)
+        $longCode = 'OP-'.str_repeat('9876543210', 14); // 143 chars (> 50, <= 150)
+        $longDoc = '000'.str_repeat('123456', 9); // 57 chars (> 20, <= 64)
+        $longPhone = '0051'.str_repeat('9', 40); // 44 chars (> 30, <= 64)
+
+        $src = DB::connection('prod_etl_setup');
+        $src->table('asignaciones')->insert([
+            'id' => 50, 'cartera_id' => 1, 'version_id' => 2, 'periodo' => '2026-12-01',
+            'codigo' => $longCode, 'documento' => $longDoc, 'nombre_cliente' => 'TITULAR LONGITUD',
+            'entidad' => $longEntity, 'departamento' => 'LIMA',
+            'deuda_capital' => '123456.789123', 'deuda_total' => '234567.654321',
+            'estado_pago' => 'PENDIENTE',
+        ]);
+        $src->table('gestiones_sp')->insert([
+            'id' => 201, 'fecha_gestion' => '2026-12-07 12:00:00', 'documento' => $longDoc,
+            'telefono' => $longPhone, 'status' => 'CONTACTO DIRECTO', 'tipificacion' => 'COMPROMÍSO – DE PAGO',
+            'observacion' => 'Homologación con tilde y guion tipográfico',
+            'fecha_pago' => '2026-12-20', 'monto_pago' => '987.654321',
+            'nombre' => 'TITULAR LONGITUD', 'cartera' => 'EXPERTIS',
+        ]);
+
+        // Agregar homologación con guion normal para verificar normalización oficial
+        $src->table('tipificaciones_homologaciones')->insert([
+            'id' => 10, 'tipificacion_original' => 'COMPROMISO - DE PAGO', 'tipificacion_normalizada' => 'COMPROMISO - DE PAGO', 'tipificacion_id' => 1, 'activo' => 1,
+        ]);
+
+        $this->artisan('escall:import-production', ['--only' => 'all', '--batch' => 100])
+            ->assertExitCode(0);
+
+        $client = DB::table('clients')->where('document_number', $longDoc)->first();
+        $this->assertNotNull($client);
+        $this->assertSame($longDoc, $client->document_number);
+        $this->assertSame($longPhone, $client->phone);
+
+        $acc = DB::table('client_accounts')->where('account_number', $longCode)->first();
+        $this->assertNotNull($acc);
+        $this->assertSame($longCode, $acc->account_number);
+        $this->assertSame($longEntity, $acc->entity_name_raw);
+        $this->assertEqualsWithDelta(123456.789123, (float) $acc->capital_amount, 0.000001);
+        $this->assertEqualsWithDelta(234567.654321, (float) $acc->total_debt, 0.000001);
+
+        $int = DB::table('interactions')->where('document_number', $longDoc)->first();
+        $this->assertNotNull($int);
+        $this->assertSame($longPhone, $int->phone);
+    }
+
+    public function test_date_filtered_and_from_id_runs_do_not_advance_global_cursor_and_historical_never_overwrites_active(): void
+    {
+        // 1. Corrida filtrada por fecha NO debe avanzar el cursor global gestiones_sp
+        $this->artisan('escall:import-production', [
+            '--only' => 'interactions',
+            '--from' => '2026-12-07',
+            '--to' => '2026-12-07',
+        ])->assertExitCode(0);
+
+        $this->assertNull(DB::table('production_import_cursors')->where('cursor_key', 'gestiones_sp')->first());
+
+        // 2. Importar clientes: fila 2 (activa 1500/2100.50) prevalece; agregar fila histórica posterior (id=60, version_id=1)
+        $this->artisan('escall:import-production', ['--only' => 'clients'])->assertExitCode(0);
+
+        DB::connection('prod_etl_setup')->table('asignaciones')->insert([
+            'id' => 60, 'cartera_id' => 1, 'version_id' => 1, 'periodo' => '2026-11-01',
+            'codigo' => 'OP-001', 'documento' => '00412345', 'nombre_cliente' => 'TITULAR CEROS',
+            'entidad' => 'BANCO SUR', 'deuda_capital' => 1.00, 'deuda_total' => 2.00, 'estado_pago' => 'HISTORICO',
+        ]);
+
+        // Reprocesar desde --from-id=60 sin avanzar cursor global y sin sobrescribir cuenta activa
+        $cursorBefore = (int) DB::table('production_import_cursors')->where('cursor_key', 'asignaciones')->value('last_source_id');
+        $this->artisan('escall:import-production', ['--only' => 'clients', '--from-id' => 60])->assertExitCode(0);
+        $cursorAfter = (int) DB::table('production_import_cursors')->where('cursor_key', 'asignaciones')->value('last_source_id');
+
+        $this->assertSame($cursorBefore, $cursorAfter);
+        $op1 = DB::table('client_accounts')->where('account_number', 'OP-001')->first();
+        $this->assertSame('activa', $op1->status);
+        $this->assertEquals(1500.00, (float) $op1->capital_amount);
+    }
+
+    public function test_exceptions_are_sanitized_without_pii_and_source_grants_are_strictly_verified(): void
+    {
+        $sqlEx = new QueryException(
+            'mysql',
+            "INSERT INTO clients (document_number, full_name) VALUES ('00412345', 'JUAN PEREZ')",
+            ['00412345', 'JUAN PEREZ'],
+            new PDOException('Duplicate entry 00412345')
+        );
+        $sanitized = ProductionDataImportService::sanitizeTechnicalError($sqlEx);
+        $this->assertStringNotContainsString('00412345', $sanitized);
+        $this->assertStringNotContainsString('JUAN PEREZ', $sanitized);
+        $this->assertStringContainsString('DatabaseError', $sanitized);
+
+        // Permisos válidos SELECT-only pasan
+        ProductionDataImportService::assertGrantLinesAreReadOnly([
+            "GRANT USAGE ON *.* TO `escarperu_ctrl_ro`@`localhost`",
+            "GRANT SELECT ON `escarperu_production`.`asignaciones` TO `escarperu_ctrl_ro`@`localhost`",
+        ], 'escarperu_production');
+
+        // Permisos con escritura/ALL PRIVILEGES son rechazados
+        $this->expectException(RuntimeException::class);
+        ProductionDataImportService::assertGrantLinesAreReadOnly([
+            "GRANT ALL PRIVILEGES ON `escarperu_production`.* TO `escarperu_admin`@`localhost`",
+        ], 'escarperu_production');
+    }
+
+    public function test_unassigned_advisor_and_demo_account_receive_403_in_production_local_mode(): void
+    {
+        $this->seed([RoleSeeder::class]);
+        $advisorRole = Role::where('name', Role::ADVISOR)->firstOrFail();
+        $adminRole = Role::where('name', Role::ADMIN)->firstOrFail();
+
+        $unassignedAdvisor = User::create([
+            'name' => 'Asesor Sin Asignacion',
+            'email' => 'asesor.sin@escallperu.com',
+            'password' => Hash::make('StrongProdPass2026!'),
+            'role_id' => $advisorRole->id,
+            'advisor_id' => null,
+            'active' => true,
+        ]);
+
+        $demoAdmin = User::create([
+            'name' => 'Admin Demo Academico',
+            'email' => 'admin@demo.test',
+            'password' => Hash::make('StrongProdPass2026!'),
+            'role_id' => $adminRole->id,
+            'active' => true,
+        ]);
+
+        // Simular APP_ENV=production con ESCALL_DATA_SOURCE=local
+        $originalEnv = $this->app['env'];
+        $this->app['env'] = 'production';
+        config(['escall.data_source' => 'local']);
+
+        try {
+            foreach ([
+                '/api/clients',
+                '/api/interactions',
+                '/api/promises',
+                '/api/documents',
+                '/api/reports/preview',
+                '/api/dashboard/kpis',
+            ] as $endpoint) {
+                $this->actingAs($unassignedAdvisor, 'sanctum')
+                    ->getJson($endpoint)
+                    ->assertStatus(403);
+
+                $this->actingAs($demoAdmin, 'sanctum')
+                    ->getJson($endpoint)
+                    ->assertStatus(403);
+            }
+        } finally {
+            $this->app['env'] = $originalEnv;
+        }
     }
 }

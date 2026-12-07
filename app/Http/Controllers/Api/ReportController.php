@@ -9,6 +9,7 @@ use App\Models\Interaction;
 use App\Models\Payment;
 use App\Models\PaymentPromise;
 use App\Models\Portfolio;
+use App\Services\AdvisorScopeGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +24,9 @@ class ReportController extends Controller
     public function preview(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
         $isAdvisor = $user->isAdvisor();
         $type = $request->query('type', 'resumen');
 
@@ -56,9 +60,12 @@ class ReportController extends Controller
     /**
      * Descarga de reporte en formato CSV codificado con UTF-8 BOM.
      */
-    public function export(Request $request): StreamedResponse
+    public function export(Request $request): StreamedResponse|JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
         $isAdvisor = $user->isAdvisor();
         $type = $request->query('type', 'resumen');
 

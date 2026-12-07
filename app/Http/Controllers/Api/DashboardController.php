@@ -10,6 +10,7 @@ use App\Models\Interaction;
 use App\Models\Payment;
 use App\Models\PaymentPromise;
 use App\Models\Portfolio;
+use App\Services\AdvisorScopeGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +24,9 @@ class DashboardController extends Controller
     public function kpis(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
         $isAdvisor = $user->isAdvisor();
         $advisorId = $isAdvisor ? $user->advisor_id : $request->query('advisor_id');
         $portfolioId = $request->query('portfolio_id');

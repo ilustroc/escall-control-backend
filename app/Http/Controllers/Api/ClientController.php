@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Assignment;
 use App\Models\AssignmentPeriod;
 use App\Models\Client;
+use App\Services\AdvisorScopeGuard;
 use App\Services\Production\ProductionReadRepository;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +24,9 @@ class ClientController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
         if ($this->prodRead->isProductionReadOnlyMode()) {
             return response()->json($this->prodRead->listClients($request->query(), $user));
         }
@@ -143,6 +147,9 @@ class ClientController extends Controller
     public function show(Request $request, int|string $id): JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
 
         if ($this->prodRead->isProductionReadOnlyMode()) {
             $detail = $this->prodRead->getClientDetail((string) $id, $user);

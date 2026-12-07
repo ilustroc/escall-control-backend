@@ -12,17 +12,16 @@ use RuntimeException;
 use Throwable;
 
 /**
- * Motor ETL seguro para importar físicamente datos operativos desde
+ * Motor ETL endurecido para importar físicamente datos operativos desde
  * escarperu_production (production_readonly) hacia escarperu_control (mysql).
  *
  * Garantías:
- * - Solo lectura estricta en origen (protegido por DatabaseGuard).
- * - Nunca ejecuta SP, TRUNCATE, DELETE masivo ni migraciones sobre origen.
- * - Upsert idempotente por lotes con cursores reanudables y bloqueo de concurrencia.
- * - Preserva ceros iniciales en documentos y teléfonos.
- * - Preserva ocurrencias repetidas legítimas usando gestiones_sp.id en source_fingerprint.
- * - No inventa asesores, correos, carteras, clientes ni pagos efectivos.
- * - Registra rechazos sanitizados (sin PII) en production_import_rejections.
+ * - Verifica SELECT DATABASE(), CURRENT_USER() y SHOW GRANTS FOR CURRENT_USER() en origen (solo SELECT).
+ * - Límite superior fijo MAX(id) por etapa y corrida; filtros (--from/--to/--limit/--from-id) no avanzan el cursor global.
+ * - Preserva longitudes completas (documento 64, teléfono 64, cuenta 150, entidad 255) y precisión DECIMAL(20,6).
+ * - Cero consultas repetidas a information_schema por fila; precarga por lotes optimizada para >125k filas.
+ * - Excepciones y rechazos 100% sanitizados (sin SQL crudo ni PII).
+ * - Versiones históricas nunca sobrescriben estados ni saldos vigentes.
  */
 class ProductionDataImportService
 {
@@ -47,27 +46,16 @@ class ProductionDataImportService
     /** @var array<string, int> normalized advisor code/name => target advisor_id */
     protected array $advisorLookup = [];
 
+    protected bool $hasClientProvinceCol = false;
+
+    protected bool $hasClientDistrictCol = false;
+
     public function __construct()
     {
         $this->sourceConnName = (string) config('escall.production_readonly_connection', 'production_readonly');
         $this->targetConnName = (string) config('database.default', 'mysql');
     }
 
-    /**
-     * Ejecuta el proceso ETL con las opciones indicadas.
-     *
-     * @param array{
-     *   only?: string,
-     *   batch?: int,
-     *   dry_run?: bool,
-     *   from?: ?string,
-     *   to?: ?string,
-     *   limit?: ?int,
-     *   reset_cursor?: bool,
-     *   source_connection?: ?string,
-     *   target_connection?: ?string
-     * } $options
-     */
     public function run(array $options = []): array
     {
         $scope = strtolower((string) ($options['only'] ?? 'all'));
@@ -80,6 +68,7 @@ class ProductionDataImportService
         $from = ! empty($options['from']) ? Carbon::parse((string) $options['from'])->startOfDay()->toDateTimeString() : null;
         $to = ! empty($options['to']) ? Carbon::parse((string) $options['to'])->endOfDay()->toDateTimeString() : null;
         $limit = isset($options['limit']) && (int) $options['limit'] > 0 ? (int) $options['limit'] : null;
+        $fromId = isset($options['from_id']) && (int) $options['from_id'] > 0 ? (int) $options['from_id'] : null;
         $resetCursor = (bool) ($options['reset_cursor'] ?? false);
 
         if (! empty($options['source_connection'])) {
@@ -99,12 +88,15 @@ class ProductionDataImportService
         $runId = null;
 
         try {
-            // 1. Verificar seguridad de ambas conexiones (DATABASE() y CURRENT_USER())
             $identities = $this->verifyConnections();
 
-            // Deshabilitar query log para control de memoria en lotes grandes
             $this->sourceDb()->disableQueryLog();
             $this->targetDb()->disableQueryLog();
+
+            // Cachear columnas opcionales UNA SOLA VEZ (cero consultas information_schema por fila)
+            $targetSchema = Schema::connection($this->targetConnName);
+            $this->hasClientProvinceCol = $targetSchema->hasColumn('clients', 'province');
+            $this->hasClientDistrictCol = $targetSchema->hasColumn('clients', 'district');
 
             if (! $dryRun) {
                 $runId = (int) $this->targetDb()->table('production_import_runs')->insertGetId([
@@ -134,6 +126,8 @@ class ProductionDataImportService
                     'contact_results' => 0,
                     'contact_result_aliases' => 0,
                 ],
+                'bounds' => [],
+                'cursor_advanced' => [],
                 'read' => 0,
                 'inserted' => 0,
                 'updated' => 0,
@@ -144,21 +138,17 @@ class ProductionDataImportService
                 'parity' => [],
             ];
 
-            // 2. Sincronizar catálogos base (carteras, alias, periodos/versiones, tipificaciones y homologaciones)
             $this->syncCatalogs($dryRun, $stats);
             $this->loadAdvisorLookup();
 
-            // 3. Importar clientes, cuentas y asignaciones
             if ($scope === 'clients' || $scope === 'all') {
-                $this->importAssignmentsAndClients($batchSize, $dryRun, $limit, $resetCursor, $runId, $stats);
+                $this->importAssignmentsAndClients($batchSize, $dryRun, $limit, $fromId, $resetCursor, $runId, $stats);
             }
 
-            // 4. Importar gestiones históricas y promesas identificadas
             if ($scope === 'interactions' || $scope === 'all') {
-                $this->importInteractionsAndPromises($batchSize, $dryRun, $from, $to, $limit, $resetCursor, $runId, $stats);
+                $this->importInteractionsAndPromises($batchSize, $dryRun, $from, $to, $limit, $fromId, $resetCursor, $runId, $stats);
             }
 
-            // 5. Verificación de paridad (cantidades y saldos activos)
             $stats['parity'] = $this->computeParitySummary();
             $stats['duration_ms'] = (int) round((microtime(true) - $t0) * 1000);
 
@@ -179,32 +169,30 @@ class ProductionDataImportService
 
             return $stats;
         } catch (Throwable $e) {
+            $safeError = self::sanitizeTechnicalError($e);
             if (! $dryRun && $runId !== null) {
                 $this->targetDb()->table('production_import_runs')->where('id', $runId)->update([
                     'status' => 'failed',
-                    'error_summary' => mb_substr($e->getMessage(), 0, 490),
+                    'error_summary' => $safeError,
                     'duration_ms' => (int) round((microtime(true) - $t0) * 1000),
                     'finished_at' => Carbon::now('America/Lima')->toDateTimeString(),
                     'updated_at' => Carbon::now('America/Lima')->toDateTimeString(),
                 ]);
             }
-            throw $e;
+            throw new RuntimeException($safeError, (int) $e->getCode());
         } finally {
             $lock->release();
         }
     }
 
     /**
-     * Verifica SELECT DATABASE() y CURRENT_USER() en ambas conexiones y aplica DatabaseGuard.
-     *
-     * @return array{source_database: string, source_user: string, target_database: string, target_user: string}
+     * Verifica SELECT DATABASE(), CURRENT_USER(), identidad exacta de origen/destino
+     * y permisos SQL reales de solo lectura en MySQL/MariaDB (SHOW GRANTS FOR CURRENT_USER()).
      */
     public function verifyConnections(): array
     {
-        // 1. Destino debe pasar DatabaseGuard (bloquea escarperu_production, escarperu_software, ESCALL)
         DatabaseGuard::assertSafeDatabase($this->targetConnName);
 
-        // 2. Origen debe estar protegido en modo solo lectura estricto
         $source = $this->sourceDb();
         DatabaseGuard::attachReadOnlyGuard($source);
 
@@ -213,14 +201,28 @@ class ProductionDataImportService
         $sourceInfo = $this->inspectConnectionIdentity($source);
         $targetInfo = $this->inspectConnectionIdentity($target);
 
-        if (
-            $source->getDriverName() !== 'sqlite'
-            && $target->getDriverName() !== 'sqlite'
-            && strtolower($sourceInfo['database']) === strtolower($targetInfo['database'])
-        ) {
-            throw new RuntimeException(
-                "Error de seguridad: origen y destino apuntan a la misma base de datos '{$sourceInfo['database']}'."
-            );
+        if ($source->getDriverName() !== 'sqlite' && $target->getDriverName() !== 'sqlite') {
+            $expectedSourceDb = strtolower(trim((string) config("database.connections.{$this->sourceConnName}.database", '')));
+            $expectedTargetDb = strtolower(trim((string) config("database.connections.{$this->targetConnName}.database", '')));
+
+            if ($expectedSourceDb !== '' && strtolower($sourceInfo['database']) !== $expectedSourceDb) {
+                throw new RuntimeException(
+                    "Identidad de origen inesperada: activa '{$sourceInfo['database']}', esperada '{$expectedSourceDb}'."
+                );
+            }
+            if ($expectedTargetDb !== '' && strtolower($targetInfo['database']) !== $expectedTargetDb) {
+                throw new RuntimeException(
+                    "Identidad de destino inesperada: activa '{$targetInfo['database']}', esperada '{$expectedTargetDb}'."
+                );
+            }
+            if (strtolower($sourceInfo['database']) === strtolower($targetInfo['database'])) {
+                throw new RuntimeException(
+                    "Error de seguridad: origen y destino apuntan a la misma base de datos '{$sourceInfo['database']}'."
+                );
+            }
+
+            // Verificar permisos SQL reales de solo lectura del usuario de origen
+            $this->assertSourceUserIsReadOnly($source, $sourceInfo['database']);
         }
 
         return [
@@ -229,6 +231,112 @@ class ProductionDataImportService
             'target_database' => $targetInfo['database'],
             'target_user' => $targetInfo['user'],
         ];
+    }
+
+    /**
+     * Comprueba mediante SHOW GRANTS FOR CURRENT_USER() que el usuario de production_readonly
+     * NO posea privilegios de escritura ni DDL sobre la base de origen.
+     */
+    public function assertSourceUserIsReadOnly(Connection $source, string $sourceDatabase): void
+    {
+        $rows = $source->select('SHOW GRANTS FOR CURRENT_USER()');
+        $grantLines = [];
+        foreach ($rows as $row) {
+            foreach ((array) $row as $val) {
+                if (is_string($val)) {
+                    $grantLines[] = $val;
+                }
+            }
+        }
+
+        self::assertGrantLinesAreReadOnly($grantLines, $sourceDatabase);
+    }
+
+    /**
+     * Valida líneas de SHOW GRANTS (testeable de forma unitaria sin requerir servidor MySQL productivo).
+     *
+     * @param array<int, string> $grantLines
+     */
+    public static function assertGrantLinesAreReadOnly(array $grantLines, string $sourceDatabase): void
+    {
+        $hasSelect = false;
+        $dbPattern = preg_quote($sourceDatabase, '/');
+
+        foreach ($grantLines as $line) {
+            $upper = strtoupper($line);
+            $appliesToSource = str_contains($upper, ' ON *.* ')
+                || preg_match("/ON\s+`?{$dbPattern}`?\./i", $line) === 1;
+
+            if (! $appliesToSource) {
+                continue;
+            }
+
+            if (preg_match('/\b(ALL\s+PRIVILEGES|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|TRIGGER|SUPER|FILE)\b/i', $upper)) {
+                throw new RuntimeException(
+                    "El usuario de production_readonly posee privilegios de escritura/DDL no permitidos sobre '{$sourceDatabase}'. Utilice el usuario dedicado de solo lectura (ej. escarperu_ctrl_ro)."
+                );
+            }
+
+            if (str_contains($upper, 'SELECT')) {
+                $hasSelect = true;
+            }
+        }
+
+        if (! $hasSelect) {
+            throw new RuntimeException(
+                "El usuario de production_readonly no cuenta con privilegios SELECT verificados sobre '{$sourceDatabase}'."
+            );
+        }
+    }
+
+    /**
+     * Sanitiza cualquier excepción para evitar filtrar SQL crudo, DNIs, teléfonos, nombres u observaciones.
+     */
+    public static function sanitizeTechnicalError(Throwable $e): string
+    {
+        $class = class_basename($e);
+        $code = (string) $e->getCode();
+
+        // Si es QueryException o PDOException, nunca incluir la consulta SQL ni bindings (pueden contener PII)
+        if ($e instanceof \Illuminate\Database\QueryException || $e instanceof \PDOException) {
+            return "DatabaseError [{$class} SQLSTATE={$code}]: Error SQL durante la operación ETL (detalle sanitizado sin PII).";
+        }
+
+        $msg = $e->getMessage();
+        // Eliminar literales entre comillas simples/dobles y secuencias numéricas de 6+ dígitos (DNI/teléfonos)
+        $msg = preg_replace("/'[^']*'/", "'[REDACTED]'", $msg) ?? $msg;
+        $msg = preg_replace('/"[^"]*"/', '"[REDACTED]"', $msg) ?? $msg;
+        $msg = preg_replace('/\b\d{6,}\b/', '[NUM]', $msg) ?? $msg;
+
+        return mb_substr("[{$class}] {$msg}", 0, 480);
+    }
+
+    /**
+     * Normalización oficial compatible con TipificacionNormalizer de Escall-Production:
+     * mayúsculas, remoción de tildes/diacríticos, normalización de guiones y espacios.
+     */
+    public static function normalizeOfficialKey(string $value): string
+    {
+        $clean = trim($value);
+        if ($clean === '') {
+            return '';
+        }
+
+        // Normalizar guiones tipográficos (en-dash, em-dash) a guion ASCII estándar
+        $clean = str_replace(["\u{2013}", "\u{2014}", "\u{2212}"], '-', $clean);
+        $clean = preg_replace('/\s*-\s*/', ' - ', $clean) ?? $clean;
+        $clean = preg_replace('/\s+/', ' ', $clean) ?? $clean;
+
+        // Normalizar tildes comunes en español
+        $clean = strtr(mb_strtoupper($clean, 'UTF-8'), [
+            'Á' => 'A', 'À' => 'A', 'Ä' => 'A', 'Â' => 'A',
+            'É' => 'E', 'È' => 'E', 'Ë' => 'E', 'Ê' => 'E',
+            'Í' => 'I', 'Ì' => 'I', 'Ï' => 'I', 'Î' => 'I',
+            'Ó' => 'O', 'Ò' => 'O', 'Ö' => 'O', 'Ô' => 'O',
+            'Ú' => 'U', 'Ù' => 'U', 'Ü' => 'U', 'Û' => 'U',
+        ]);
+
+        return trim($clean);
     }
 
     protected function inspectConnectionIdentity(Connection $conn): array
@@ -252,7 +360,6 @@ class ProductionDataImportService
     {
         $now = Carbon::now('America/Lima')->toDateTimeString();
 
-        // A. Carteras -> portfolios
         $carteras = $this->sourceDb()->table('carteras')->orderBy('id')->get();
         foreach ($carteras as $c) {
             $name = trim((string) $c->nombre);
@@ -274,28 +381,25 @@ class ProductionDataImportService
                         'updated_at' => $now,
                     ]);
                 }
+            } elseif ($dryRun) {
+                $portfolioId = -1 * (int) $c->id;
             } else {
-                if ($dryRun) {
-                    $portfolioId = -1 * (int) $c->id;
-                } else {
-                    $portfolioId = (int) $this->targetDb()->table('portfolios')->insertGetId([
-                        'code' => $code,
-                        'name' => $name,
-                        'description' => 'Cartera importada desde Escall-Production',
-                        'active' => (bool) $c->activo,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ]);
-                }
+                $portfolioId = (int) $this->targetDb()->table('portfolios')->insertGetId([
+                    'code' => $code,
+                    'name' => $name,
+                    'description' => 'Cartera importada desde Escall-Production',
+                    'active' => (bool) $c->activo,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
             }
 
             $this->carteraMap[(int) $c->id] = $portfolioId;
-            $this->portfolioLookup[$this->normalizeKey($name)] = $portfolioId;
-            $this->portfolioLookup[$this->normalizeKey($code)] = $portfolioId;
+            $this->portfolioLookup[self::normalizeOfficialKey($name)] = $portfolioId;
+            $this->portfolioLookup[self::normalizeOfficialKey($code)] = $portfolioId;
             $stats['catalogs']['portfolios']++;
         }
 
-        // B. Cartera aliases -> portfolio_aliases
         if (Schema::connection($this->sourceConnName)->hasTable('cartera_aliases')) {
             $aliases = $this->sourceDb()->table('cartera_aliases')->orderBy('id')->get();
             foreach ($aliases as $a) {
@@ -318,21 +422,19 @@ class ProductionDataImportService
                         ]);
                     }
                 }
-                $this->portfolioLookup[$this->normalizeKey($aliasRaw)] = $portfolioId;
+                $this->portfolioLookup[self::normalizeOfficialKey($aliasRaw)] = $portfolioId;
                 $stats['catalogs']['portfolio_aliases']++;
             }
         }
 
-        // Cargar también portfolios y aliases existentes en destino para lookups completos
         foreach ($this->targetDb()->table('portfolios')->get() as $p) {
-            $this->portfolioLookup[$this->normalizeKey((string) $p->name)] = (int) $p->id;
-            $this->portfolioLookup[$this->normalizeKey((string) $p->code)] = (int) $p->id;
+            $this->portfolioLookup[self::normalizeOfficialKey((string) $p->name)] = (int) $p->id;
+            $this->portfolioLookup[self::normalizeOfficialKey((string) $p->code)] = (int) $p->id;
         }
         foreach ($this->targetDb()->table('portfolio_aliases')->get() as $pa) {
-            $this->portfolioLookup[$this->normalizeKey((string) $pa->alias_raw)] = (int) $pa->portfolio_id;
+            $this->portfolioLookup[self::normalizeOfficialKey((string) $pa->alias_raw)] = (int) $pa->portfolio_id;
         }
 
-        // C. Asignacion versiones -> assignment_periods
         if (Schema::connection($this->sourceConnName)->hasTable('asignacion_versiones')) {
             $versions = $this->sourceDb()->table('asignacion_versiones')->orderBy('id')->get();
             foreach ($versions as $v) {
@@ -350,20 +452,18 @@ class ProductionDataImportService
                             'updated_at' => $now,
                         ]);
                     }
+                } elseif ($dryRun) {
+                    $periodId = -1 * (int) $v->id;
                 } else {
-                    if ($dryRun) {
-                        $periodId = -1 * (int) $v->id;
-                    } else {
-                        $periodId = (int) $this->targetDb()->table('assignment_periods')->insertGetId([
-                            'code' => $code,
-                            'name' => $periodName,
-                            'start_date' => $date->copy()->startOfMonth()->toDateString(),
-                            'end_date' => $date->copy()->endOfMonth()->toDateString(),
-                            'is_active' => $isActive,
-                            'created_at' => $now,
-                            'updated_at' => $now,
-                        ]);
-                    }
+                    $periodId = (int) $this->targetDb()->table('assignment_periods')->insertGetId([
+                        'code' => $code,
+                        'name' => $periodName,
+                        'start_date' => $date->copy()->startOfMonth()->toDateString(),
+                        'end_date' => $date->copy()->endOfMonth()->toDateString(),
+                        'is_active' => $isActive,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
                 }
 
                 $this->versionMap[(int) $v->id] = [
@@ -375,13 +475,11 @@ class ProductionDataImportService
             }
         }
 
-        // D. Tipificaciones -> contact_results & tipificaciones_homologaciones -> contact_result_aliases
         $this->syncTipificaciones($dryRun, $stats, $now);
     }
 
     protected function syncTipificaciones(bool $dryRun, array &$stats, string $now): void
     {
-        // Asegurar grupos base si aún no existen
         $groupMap = [];
         foreach ($this->targetDb()->table('contact_groups')->get() as $g) {
             $groupMap[strtoupper((string) $g->code)] = (int) $g->id;
@@ -404,19 +502,16 @@ class ProductionDataImportService
             }
         }
 
-        // Cargar contact_results existentes en destino
+        $crById = [];
         foreach ($this->targetDb()->table('contact_results')->get() as $cr) {
             $entry = ['id' => (int) $cr->id, 'generates_promise' => (bool) $cr->generates_promise];
-            $this->tipificacionLookup[$this->normalizeKey((string) $cr->code)] = $entry;
-            $this->tipificacionLookup[$this->normalizeKey((string) $cr->name)] = $entry;
+            $crById[(int) $cr->id] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey((string) $cr->code)] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey((string) $cr->name)] = $entry;
         }
         foreach ($this->targetDb()->table('contact_result_aliases')->get() as $cra) {
-            $cr = $this->targetDb()->table('contact_results')->where('id', $cra->contact_result_id)->first();
-            if ($cr) {
-                $this->tipificacionLookup[$this->normalizeKey((string) $cra->alias_raw)] = [
-                    'id' => (int) $cr->id,
-                    'generates_promise' => (bool) $cr->generates_promise,
-                ];
+            if (isset($crById[(int) $cra->contact_result_id])) {
+                $this->tipificacionLookup[self::normalizeOfficialKey((string) $cra->alias_raw)] = $crById[(int) $cra->contact_result_id];
             }
         }
 
@@ -429,16 +524,17 @@ class ProductionDataImportService
         foreach ($tips as $t) {
             $code = strtoupper(trim((string) $t->codigo));
             $desc = trim((string) $t->descripcion);
-            $tipo = strtoupper(trim((string) $t->tipo_contacto));
+            $tipo = self::normalizeOfficialKey((string) $t->tipo_contacto);
 
             $groupCode = str_contains($tipo, 'NO EFECTIVO') || str_contains($tipo, 'INDIRECTO')
                 ? 'CI'
                 : (str_contains($tipo, 'EFECTIVO') || str_contains($tipo, 'DIRECTO') ? 'CD' : 'NC');
             $groupId = $groupMap[$groupCode] ?? ($groupMap['NC'] ?? array_values($groupMap)[0] ?? null);
 
+            $descNorm = self::normalizeOfficialKey($desc);
             $generatesPromise = in_array($code, ['PDP', 'PP', 'CP', 'COMPROMISO'], true)
-                || str_contains(strtoupper($desc), 'PROMESA')
-                || str_contains(strtoupper($desc), 'COMPROMISO');
+                || str_contains($descNorm, 'PROMESA')
+                || str_contains($descNorm, 'COMPROMISO');
             $isEffective = $groupCode === 'CD';
 
             $existing = $this->targetDb()->table('contact_results')
@@ -465,9 +561,9 @@ class ProductionDataImportService
 
             $entry = ['id' => $resultId, 'generates_promise' => $generatesPromise];
             $sourceTipIdToTarget[(int) $t->id] = $entry;
-            $this->tipificacionLookup[$this->normalizeKey($code)] = $entry;
-            $this->tipificacionLookup[$this->normalizeKey($desc)] = $entry;
-            $this->tipificacionLookup[$this->normalizeKey("{$code} - {$desc}")] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey($code)] = $entry;
+            $this->tipificacionLookup[$descNorm] = $entry;
+            $this->tipificacionLookup[self::normalizeOfficialKey("{$code} - {$desc}")] = $entry;
             $stats['catalogs']['contact_results']++;
         }
 
@@ -479,7 +575,7 @@ class ProductionDataImportService
                     continue;
                 }
                 foreach (array_unique(array_filter([trim((string) $h->tipificacion_original), trim((string) $h->tipificacion_normalizada)])) as $alias) {
-                    $this->tipificacionLookup[$this->normalizeKey($alias)] = $targetEntry;
+                    $this->tipificacionLookup[self::normalizeOfficialKey($alias)] = $targetEntry;
                     if (! $dryRun && $targetEntry['id'] > 0) {
                         $exists = $this->targetDb()->table('contact_result_aliases')
                             ->where('contact_result_id', $targetEntry['id'])
@@ -504,8 +600,8 @@ class ProductionDataImportService
     {
         $this->advisorLookup = [];
         foreach ($this->targetDb()->table('advisors')->get() as $adv) {
-            $this->advisorLookup[$this->normalizeKey((string) $adv->code)] = (int) $adv->id;
-            $this->advisorLookup[$this->normalizeKey((string) $adv->name)] = (int) $adv->id;
+            $this->advisorLookup[self::normalizeOfficialKey((string) $adv->code)] = (int) $adv->id;
+            $this->advisorLookup[self::normalizeOfficialKey((string) $adv->name)] = (int) $adv->id;
         }
     }
 
@@ -513,15 +609,23 @@ class ProductionDataImportService
         int $batchSize,
         bool $dryRun,
         ?int $limit,
+        ?int $fromId,
         bool $resetCursor,
         ?int $runId,
         array &$stats
     ): void {
         $cursorKey = 'asignaciones';
-        $lastId = $resetCursor ? 0 : $this->getCursorLastId($cursorKey);
+        $maxSourceId = (int) ($this->sourceDb()->table('asignaciones')->max('id') ?? 0);
+        $stats['bounds'][$cursorKey] = $maxSourceId;
+
+        // Si se usa --from-id para reprocesar un rango puntual, NO avanzar el cursor global
+        $canAdvanceGlobalCursor = $fromId === null;
+        $stats['cursor_advanced'][$cursorKey] = false;
+
+        $lastId = $fromId !== null ? max(0, $fromId - 1) : ($resetCursor ? 0 : $this->getCursorLastId($cursorKey));
         $processed = 0;
 
-        while (true) {
+        while ($lastId < $maxSourceId) {
             $take = $limit !== null ? min($batchSize, max(0, $limit - $processed)) : $batchSize;
             if ($take <= 0) {
                 break;
@@ -530,6 +634,7 @@ class ProductionDataImportService
             $rows = $this->sourceDb()
                 ->table('asignaciones')
                 ->where('id', '>', $lastId)
+                ->where('id', '<=', $maxSourceId)
                 ->orderBy('id')
                 ->limit($take)
                 ->get();
@@ -538,16 +643,30 @@ class ProductionDataImportService
                 break;
             }
 
+            // Precarga por lotes de clientes existentes para evitar N+1 (optimizado para >126k filas)
+            $docsInBatch = $rows->pluck('documento')
+                ->map(fn ($d) => trim((string) ($d ?? '')))
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            $existingClientsByKey = [];
+            if (! empty($docsInBatch)) {
+                foreach ($this->targetDb()->table('clients')->whereIn('document_number', $docsInBatch)->get() as $cl) {
+                    $existingClientsByKey["{$cl->document_type}|{$cl->document_number}"] = $cl;
+                }
+            }
+
             $batchRejections = [];
             $now = Carbon::now('America/Lima')->toDateTimeString();
 
-            $processor = function () use ($rows, $dryRun, $now, &$stats, &$batchRejections, &$lastId, &$processed): void {
+            $processor = function () use ($rows, &$existingClientsByKey, $dryRun, $now, &$stats, &$batchRejections, &$lastId, &$processed): void {
                 foreach ($rows as $row) {
                     $lastId = (int) $row->id;
                     $processed++;
                     $stats['read']++;
 
-                    // Preservar ceros iniciales estrictamente como string
                     $doc = trim((string) ($row->documento ?? ''));
                     $codigo = trim((string) ($row->codigo ?? ''));
                     $portfolioId = $this->carteraMap[(int) $row->cartera_id] ?? null;
@@ -558,24 +677,29 @@ class ProductionDataImportService
                         continue;
                     }
 
+                    // Nunca truncar identificadores críticos: rechazar si exceden el esquema (64 / 150)
+                    if (mb_strlen($doc, 'UTF-8') > 64 || mb_strlen($codigo, 'UTF-8') > 150) {
+                        $this->pushRejection($batchRejections, $stats, 'asignacion', (string) $row->id, 'IDENTIFIER_TOO_LONG', 'Documento (>64) o codigo (>150) excede el limite del esquema.');
+                        continue;
+                    }
+
                     if ($portfolioId === null || $versionMeta === null) {
                         $this->pushRejection($batchRejections, $stats, 'asignacion', (string) $row->id, 'INVALID_RELATION', 'Cartera o version de asignacion no encontrada.');
                         continue;
                     }
 
                     $docType = strlen($doc) === 11 ? 'RUC' : (strlen($doc) === 8 ? 'DNI' : 'DOC');
+                    $clientKey = "{$docType}|{$doc}";
                     $fullName = trim((string) ($row->nombre_cliente ?? '')) ?: 'TITULAR SIN NOMBRE';
-                    $capital = round((float) ($row->deuda_capital ?? 0), 2);
-                    $totalDebt = round((float) ($row->deuda_total ?? 0), 2);
+                    // Preservar precisión DECIMAL(20,6) del origen
+                    $capital = number_format((float) ($row->deuda_capital ?? 0), 6, '.', '');
+                    $totalDebt = number_format((float) ($row->deuda_total ?? 0), 6, '.', '');
                     $paymentStatus = trim((string) ($row->estado_pago ?? '')) ?: null;
+                    $entityNameRaw = $row->entidad ? mb_substr(trim((string) $row->entidad), 0, 255) : null;
                     $isActiveVersion = (bool) $versionMeta['is_active'];
 
                     if ($dryRun) {
-                        $existsClient = $this->targetDb()->table('clients')
-                            ->where('document_type', $docType)
-                            ->where('document_number', $doc)
-                            ->exists();
-                        if ($existsClient) {
+                        if (isset($existingClientsByKey[$clientKey])) {
                             $stats['updated']++;
                         } else {
                             $stats['inserted']++;
@@ -583,11 +707,7 @@ class ProductionDataImportService
                         continue;
                     }
 
-                    // 1. Upsert Client (preservando ceros iniciales)
-                    $existingClient = $this->targetDb()->table('clients')
-                        ->where('document_type', $docType)
-                        ->where('document_number', $doc)
-                        ->first();
+                    $existingClient = $existingClientsByKey[$clientKey] ?? null;
 
                     $clientPayload = [
                         'full_name' => mb_substr($fullName, 0, 200),
@@ -596,11 +716,10 @@ class ProductionDataImportService
                         'is_demo' => false,
                         'updated_at' => $now,
                     ];
-
-                    if (Schema::connection($this->targetConnName)->hasColumn('clients', 'province')) {
+                    if ($this->hasClientProvinceCol) {
                         $clientPayload['province'] = $row->provincia ? mb_substr(trim((string) $row->provincia), 0, 100) : ($existingClient->province ?? null);
                     }
-                    if (Schema::connection($this->targetConnName)->hasColumn('clients', 'district')) {
+                    if ($this->hasClientDistrictCol) {
                         $clientPayload['district'] = $row->distrito ? mb_substr(trim((string) $row->distrito), 0, 100) : ($existingClient->district ?? null);
                     }
 
@@ -613,25 +732,29 @@ class ProductionDataImportService
                             'document_number' => $doc,
                             'created_at' => $now,
                         ]));
+                        $existingClientsByKey[$clientKey] = (object) array_merge($clientPayload, [
+                            'id' => $clientId,
+                            'document_type' => $docType,
+                            'document_number' => $doc,
+                        ]);
                     }
 
-                    // 2. Upsert ClientAccount (versión activa prevalece sobre histórica)
+                    // Upsert ClientAccount sin truncar codigo (VARCHAR 150) y protegiendo cuentas activas frente a históricas
                     $existingAccount = $this->targetDb()->table('client_accounts')
                         ->where('client_id', $clientId)
                         ->where('portfolio_id', $portfolioId)
-                        ->where('account_number', mb_substr($codigo, 0, 50))
+                        ->where('account_number', $codigo)
                         ->first();
 
                     $accountStatus = $isActiveVersion ? 'activa' : 'historica';
                     if ($existingAccount) {
                         $accountId = (int) $existingAccount->id;
-                        // Solo sobrescribir saldos si la fila es de versión activa o la cuenta aún no era activa
                         if ($isActiveVersion || $existingAccount->status !== 'activa') {
                             $this->targetDb()->table('client_accounts')->where('id', $accountId)->update([
                                 'capital_amount' => $capital,
                                 'total_debt' => $totalDebt,
                                 'payment_status' => $paymentStatus,
-                                'entity_name_raw' => $row->entidad ? mb_substr(trim((string) $row->entidad), 0, 150) : $existingAccount->entity_name_raw,
+                                'entity_name_raw' => $entityNameRaw ?? $existingAccount->entity_name_raw,
                                 'status' => $accountStatus,
                                 'is_demo' => false,
                                 'updated_at' => $now,
@@ -642,12 +765,12 @@ class ProductionDataImportService
                         $accountId = (int) $this->targetDb()->table('client_accounts')->insertGetId([
                             'client_id' => $clientId,
                             'portfolio_id' => $portfolioId,
-                            'entity_name_raw' => $row->entidad ? mb_substr(trim((string) $row->entidad), 0, 150) : null,
-                            'account_number' => mb_substr($codigo, 0, 50),
+                            'entity_name_raw' => $entityNameRaw,
+                            'account_number' => $codigo,
                             'capital_amount' => $capital,
-                            'interest_amount' => 0.00,
+                            'interest_amount' => '0.000000',
                             'total_debt' => $totalDebt,
-                            'accumulated_payment' => 0.00,
+                            'accumulated_payment' => '0.000000',
                             'currency' => 'PEN',
                             'status' => $accountStatus,
                             'payment_status' => $paymentStatus,
@@ -658,7 +781,7 @@ class ProductionDataImportService
                         $stats['inserted']++;
                     }
 
-                    // 3. Upsert Assignment (sin inventar advisor_id)
+                    // Upsert Assignment: nunca degradar una asignación 'vigente' a 'historica'
                     $periodId = $versionMeta['period_id'];
                     $existingAssignment = $this->targetDb()->table('assignments')
                         ->where('client_account_id', $accountId)
@@ -667,10 +790,12 @@ class ProductionDataImportService
 
                     $assignmentStatus = $isActiveVersion ? 'vigente' : 'historica';
                     if ($existingAssignment) {
-                        $this->targetDb()->table('assignments')->where('id', $existingAssignment->id)->update([
-                            'status' => $assignmentStatus,
-                            'updated_at' => $now,
-                        ]);
+                        if ($isActiveVersion && $existingAssignment->status !== 'vigente') {
+                            $this->targetDb()->table('assignments')->where('id', $existingAssignment->id)->update([
+                                'status' => 'vigente',
+                                'updated_at' => $now,
+                            ]);
+                        }
                     } else {
                         $this->targetDb()->table('assignments')->insert([
                             'client_account_id' => $accountId,
@@ -688,10 +813,13 @@ class ProductionDataImportService
             if ($dryRun) {
                 $processor();
             } else {
-                $this->targetDb()->transaction(function () use ($processor, &$batchRejections, $runId, $cursorKey, &$lastId, $rows): void {
+                $this->targetDb()->transaction(function () use ($processor, &$batchRejections, $runId, $cursorKey, &$lastId, $rows, $canAdvanceGlobalCursor, &$stats): void {
                     $processor();
                     $this->flushRejections($runId, $batchRejections);
-                    $this->saveCursor($cursorKey, $lastId, $runId, $rows->count());
+                    if ($canAdvanceGlobalCursor) {
+                        $this->saveCursor($cursorKey, $lastId, $runId, $rows->count());
+                        $stats['cursor_advanced'][$cursorKey] = true;
+                    }
                 });
             }
 
@@ -705,15 +833,26 @@ class ProductionDataImportService
         ?string $from,
         ?string $to,
         ?int $limit,
+        ?int $fromId,
         bool $resetCursor,
         ?int $runId,
         array &$stats
     ): void {
         $cursorKey = 'gestiones_sp';
-        $lastId = $resetCursor ? 0 : $this->getCursorLastId($cursorKey);
+        $maxSourceId = (int) ($this->sourceDb()->table('gestiones_sp')->max('id') ?? 0);
+        $stats['bounds'][$cursorKey] = $maxSourceId;
+
+        // Filtros por fecha (--from/--to) o --from-id NO deben avanzar el cursor global
+        $isDateFiltered = $from !== null || $to !== null;
+        $canAdvanceGlobalCursor = ! $isDateFiltered && $fromId === null;
+        $stats['cursor_advanced'][$cursorKey] = false;
+
+        $lastId = $fromId !== null
+            ? max(0, $fromId - 1)
+            : (($resetCursor || $isDateFiltered) ? 0 : $this->getCursorLastId($cursorKey));
         $processed = 0;
 
-        while (true) {
+        while ($lastId < $maxSourceId) {
             $take = $limit !== null ? min($batchSize, max(0, $limit - $processed)) : $batchSize;
             if ($take <= 0) {
                 break;
@@ -722,6 +861,7 @@ class ProductionDataImportService
             $q = $this->sourceDb()
                 ->table('gestiones_sp')
                 ->where('id', '>', $lastId)
+                ->where('id', '<=', $maxSourceId)
                 ->orderBy('id')
                 ->limit($take);
 
@@ -737,7 +877,7 @@ class ProductionDataImportService
                 break;
             }
 
-            // Pre-cargar client_ids por documento del lote para evitar N+1
+            // Precarga en bloque por lote (optimizado para ~134,701 gestiones)
             $docs = $rows->pluck('documento')
                 ->map(fn ($d) => trim((string) ($d ?? '')))
                 ->filter()
@@ -753,10 +893,17 @@ class ProductionDataImportService
                     ->map(fn ($id) => (int) $id)
                     ->all();
 
+            $fingerprints = $rows->map(fn ($r) => hash('sha256', "escarperu_production:gestiones_sp:{$r->id}"))->all();
+            $existingByFp = $this->targetDb()->table('interactions')
+                ->whereIn('source_fingerprint', $fingerprints)
+                ->pluck('id', 'source_fingerprint')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
             $batchRejections = [];
             $now = Carbon::now('America/Lima')->toDateTimeString();
 
-            $processor = function () use ($rows, $clientIdByDoc, $dryRun, $now, &$stats, &$batchRejections, &$lastId, &$processed): void {
+            $processor = function () use ($rows, $clientIdByDoc, $existingByFp, $dryRun, $now, &$stats, &$batchRejections, &$lastId, &$processed): void {
                 foreach ($rows as $row) {
                     $lastId = (int) $row->id;
                     $processed++;
@@ -772,33 +919,34 @@ class ProductionDataImportService
                         continue;
                     }
 
-                    $portfolioId = $this->portfolioLookup[$this->normalizeKey($carteraRaw)] ?? null;
+                    if (mb_strlen($doc, 'UTF-8') > 64 || ($phone !== null && mb_strlen($phone, 'UTF-8') > 64)) {
+                        $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'IDENTIFIER_TOO_LONG', 'Documento o telefono excede 64 caracteres.');
+                        continue;
+                    }
+
+                    $portfolioId = $this->portfolioLookup[self::normalizeOfficialKey($carteraRaw)] ?? null;
                     if ($portfolioId === null) {
                         $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'UNMAPPED_PORTFOLIO', 'Cartera de origen sin mapeo valido.');
                         continue;
                     }
 
-                    $tipResolved = $this->tipificacionLookup[$this->normalizeKey($tipRaw)] ?? null;
+                    $tipResolved = $this->tipificacionLookup[self::normalizeOfficialKey($tipRaw)] ?? null;
                     if ($tipResolved === null) {
                         $this->pushRejection($batchRejections, $stats, 'gestion', (string) $row->id, 'UNMAPPED_TIPIFICACION', 'Tipificacion de origen no homologable.');
                         continue;
                     }
 
-                    // Identidad estable por PK de origen (preserva ocurrencias repetidas legítimas)
                     $fingerprint = hash('sha256', "escarperu_production:gestiones_sp:{$row->id}");
                     $clientId = $clientIdByDoc[$doc] ?? null;
-
-                    // Resolver asesor únicamente si existe en extra_fields y coincide con catálogo real
                     $advisorId = $this->resolveAdvisorFromExtraFields($row->extra_fields ?? null);
 
                     $commitmentDate = ! empty($row->fecha_pago) ? Carbon::parse((string) $row->fecha_pago)->toDateString() : null;
                     $commitmentAmount = $row->monto_pago !== null && (float) $row->monto_pago > 0
-                        ? round((float) $row->monto_pago, 2)
+                        ? number_format((float) $row->monto_pago, 6, '.', '')
                         : null;
 
                     if ($dryRun) {
-                        $existsInt = $this->targetDb()->table('interactions')->where('source_fingerprint', $fingerprint)->exists();
-                        if ($existsInt) {
+                        if (isset($existingByFp[$fingerprint])) {
                             $stats['skipped']++;
                         } else {
                             $stats['inserted']++;
@@ -809,17 +957,12 @@ class ProductionDataImportService
                         continue;
                     }
 
-                    // Actualizar teléfono en cliente si el cliente existe y no tenía teléfono
                     if ($clientId !== null && $phone !== null) {
                         $this->targetDb()->table('clients')
                             ->where('id', $clientId)
                             ->whereNull('phone')
-                            ->update(['phone' => mb_substr($phone, 0, 30), 'updated_at' => $now]);
+                            ->update(['phone' => $phone, 'updated_at' => $now]);
                     }
-
-                    $existingInteraction = $this->targetDb()->table('interactions')
-                        ->where('source_fingerprint', $fingerprint)
-                        ->first();
 
                     $payload = [
                         'managed_at' => (string) $row->fecha_gestion,
@@ -827,8 +970,8 @@ class ProductionDataImportService
                         'advisor_id' => $advisorId,
                         'portfolio_id' => $portfolioId,
                         'contact_result_id' => $tipResolved['id'],
-                        'document_number' => mb_substr($doc, 0, 20),
-                        'phone' => $phone ? mb_substr($phone, 0, 30) : null,
+                        'document_number' => $doc,
+                        'phone' => $phone,
                         'channel' => 'call',
                         'observation' => $row->observacion ?? null,
                         'contact_type_raw' => $row->status ? mb_substr(trim((string) $row->status), 0, 100) : null,
@@ -842,8 +985,8 @@ class ProductionDataImportService
                         'updated_at' => $now,
                     ];
 
-                    if ($existingInteraction) {
-                        $interactionId = (int) $existingInteraction->id;
+                    if (isset($existingByFp[$fingerprint])) {
+                        $interactionId = $existingByFp[$fingerprint];
                         $this->targetDb()->table('interactions')->where('id', $interactionId)->update($payload);
                         $stats['updated']++;
                     } else {
@@ -854,7 +997,6 @@ class ProductionDataImportService
                         $stats['inserted']++;
                     }
 
-                    // Compromiso de pago (estrictamente separado de pagos efectivos)
                     if ($tipResolved['generates_promise'] && $commitmentDate !== null && $commitmentAmount !== null) {
                         $existingPromise = $this->targetDb()->table('payment_promises')
                             ->where('interaction_id', $interactionId)
@@ -887,10 +1029,13 @@ class ProductionDataImportService
             if ($dryRun) {
                 $processor();
             } else {
-                $this->targetDb()->transaction(function () use ($processor, &$batchRejections, $runId, $cursorKey, &$lastId, $rows): void {
+                $this->targetDb()->transaction(function () use ($processor, &$batchRejections, $runId, $cursorKey, &$lastId, $rows, $canAdvanceGlobalCursor, &$stats): void {
                     $processor();
                     $this->flushRejections($runId, $batchRejections);
-                    $this->saveCursor($cursorKey, $lastId, $runId, $rows->count());
+                    if ($canAdvanceGlobalCursor) {
+                        $this->saveCursor($cursorKey, $lastId, $runId, $rows->count());
+                        $stats['cursor_advanced'][$cursorKey] = true;
+                    }
                 });
             }
 
@@ -920,10 +1065,10 @@ class ProductionDataImportService
         return [
             'source_active_accounts' => (int) ($sourceActiveAgg->cnt ?? 0),
             'target_active_accounts' => (int) ($targetActiveAgg->cnt ?? 0),
-            'source_active_capital' => round((float) ($sourceActiveAgg->cap ?? 0), 2),
-            'target_active_capital' => round((float) ($targetActiveAgg->cap ?? 0), 2),
-            'source_active_total_debt' => round((float) ($sourceActiveAgg->tot ?? 0), 2),
-            'target_active_total_debt' => round((float) ($targetActiveAgg->tot ?? 0), 2),
+            'source_active_capital' => round((float) ($sourceActiveAgg->cap ?? 0), 6),
+            'target_active_capital' => round((float) ($targetActiveAgg->cap ?? 0), 6),
+            'source_active_total_debt' => round((float) ($sourceActiveAgg->tot ?? 0), 6),
+            'target_active_total_debt' => round((float) ($targetActiveAgg->tot ?? 0), 6),
             'source_interactions_total' => Schema::connection($this->sourceConnName)->hasTable('gestiones_sp')
                 ? (int) $this->sourceDb()->table('gestiones_sp')->count()
                 : 0,
@@ -944,7 +1089,7 @@ class ProductionDataImportService
         }
         foreach (['asesor', 'advisor', 'usuario', 'agente'] as $key) {
             if (! empty($decoded[$key]) && is_string($decoded[$key])) {
-                $found = $this->advisorLookup[$this->normalizeKey($decoded[$key])] ?? null;
+                $found = $this->advisorLookup[self::normalizeOfficialKey($decoded[$key])] ?? null;
                 if ($found !== null) {
                     return $found;
                 }
@@ -1017,13 +1162,6 @@ class ProductionDataImportService
         ]), $batchRejections);
 
         $this->targetDb()->table('production_import_rejections')->insert($rows);
-    }
-
-    protected function normalizeKey(string $value): string
-    {
-        $clean = preg_replace('/\s+/', ' ', trim($value)) ?? trim($value);
-
-        return mb_strtoupper($clean, 'UTF-8');
     }
 
     protected function normalizeCode(string $value, string $fallback): string

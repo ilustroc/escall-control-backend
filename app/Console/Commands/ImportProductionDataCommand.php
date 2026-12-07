@@ -15,6 +15,7 @@ class ImportProductionDataCommand extends Command
                             {--from= : Fecha inicial opcional para gestiones (YYYY-MM-DD)}
                             {--to= : Fecha final opcional para gestiones (YYYY-MM-DD)}
                             {--limit= : Límite máximo opcional de registros por etapa}
+                            {--from-id= : ID inicial opcional para reprocesar un rango puntual sin alterar el cursor global}
                             {--reset-cursor : Reiniciar cursor para reprocesar desde ID 0 de forma idempotente}';
 
     protected $description = 'Importa físicamente clientes, cuentas, asignaciones y gestiones reales desde escarperu_production (solo lectura) hacia escarperu_control.';
@@ -33,6 +34,10 @@ class ImportProductionDataCommand extends Command
             $batch
         ));
 
+        if ($dryRun) {
+            $this->warn('AVISO: --dry-run valida lectura, homologación y reglas de negocio sin escribir en destino, pero no sustituye una validación SQL real en MariaDB sobre una base desechable.');
+        }
+
         try {
             $result = $importer->run([
                 'only' => $only,
@@ -41,6 +46,7 @@ class ImportProductionDataCommand extends Command
                 'from' => $this->option('from') ?: null,
                 'to' => $this->option('to') ?: null,
                 'limit' => $this->option('limit') ? (int) $this->option('limit') : null,
+                'from_id' => $this->option('from-id') ? (int) $this->option('from-id') : null,
                 'reset_cursor' => (bool) $this->option('reset-cursor'),
             ]);
 

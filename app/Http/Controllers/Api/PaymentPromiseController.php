@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\PaymentPromise;
+use App\Services\AdvisorScopeGuard;
 use App\Services\PaymentPromiseService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -20,6 +21,10 @@ class PaymentPromiseController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+
         // 1. Ejecutar actualización dinámica de estados y conciliación con pagos bancarios
         $this->promiseService->updateDynamicStatuses();
         $this->promiseService->autoReconcilePayments();

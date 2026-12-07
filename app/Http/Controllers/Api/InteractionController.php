@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Interaction;
+use App\Services\AdvisorScopeGuard;
 use App\Services\Production\ProductionReadRepository;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -21,6 +22,9 @@ class InteractionController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
+            return $denied;
+        }
         if ($this->prodRead->isProductionReadOnlyMode()) {
             return response()->json($this->prodRead->listInteractions($request->query(), $user));
         }

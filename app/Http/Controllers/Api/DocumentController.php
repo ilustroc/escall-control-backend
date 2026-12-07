@@ -10,6 +10,7 @@ use App\Models\DocumentTemplateVariable;
 use App\Models\DocumentTemplateVersion;
 use App\Models\GeneratedDocument;
 use App\Models\UserNotification;
+use App\Services\AdvisorScopeGuard;
 use App\Services\DocumentGeneratorService;
 use App\Services\ILovePdfService;
 use Illuminate\Http\JsonResponse;
@@ -142,6 +143,10 @@ class DocumentController extends Controller
 
     public function preview(Request $request): JsonResponse
     {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'templateId' => 'required|integer|exists:document_templates,id',
             'clientId' => 'nullable|integer|exists:clients,id',
@@ -171,6 +176,10 @@ class DocumentController extends Controller
 
         $template = DocumentTemplate::findOrFail($validated['templateId']);
         $format = $validated['format'] ?? 'DOCX';
+
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
 
         if ($format === 'PDF'
             && (config('escall.data_source') === 'production_readonly' || app()->environment('production'))
@@ -259,6 +268,10 @@ class DocumentController extends Controller
 
     public function listDocuments(Request $request): JsonResponse
     {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+
         $query = GeneratedDocument::with(['client', 'generatedBy'])->orderByDesc('created_at');
         if ($request->user()->isAdvisor()) {
             $query->where('generated_by_user_id', $request->user()->id);
@@ -269,8 +282,12 @@ class DocumentController extends Controller
         ]);
     }
 
-    public function status(int $id): JsonResponse
+    public function status(int $id, Request $request): JsonResponse
     {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+
         $doc = GeneratedDocument::with(['client', 'generatedBy', 'conversionLogs'])->findOrFail($id);
 
         return response()->json(['data' => $this->formatDocument($doc)]);
@@ -278,6 +295,10 @@ class DocumentController extends Controller
 
     public function download(int $id, Request $request)
     {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+
         $doc = GeneratedDocument::findOrFail($id);
         if ($request->user()->isAdvisor() && $doc->generated_by_user_id !== $request->user()->id) {
             return response()->json(['message' => 'Acceso denegado.'], Response::HTTP_FORBIDDEN);
