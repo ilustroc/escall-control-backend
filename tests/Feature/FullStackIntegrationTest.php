@@ -175,7 +175,7 @@ class FullStackIntegrationTest extends TestCase
             ->assertJsonPath('data.promisesDue', false);
     }
 
-    public function test_phpword_docx_generation_download_and_ilovepdf_unconfigured_handling(): void
+    public function test_document_generation_requires_uploaded_original_template(): void
     {
         $admin = User::where('email', 'admin@demo.test')->firstOrFail();
 
@@ -187,34 +187,15 @@ class FullStackIntegrationTest extends TestCase
         $this->assertNotEmpty($templates);
         $templateId = (int) $templates[0]['id'];
 
-        // 1. Real PHPWord DOCX generation
         $genDocx = $this->actingAs($admin, 'sanctum')
             ->postJson('/api/documents/generate', [
                 'templateId' => $templateId,
                 'format' => 'DOCX',
+                'synthetic' => true,
             ]);
 
-        $genDocx->assertStatus(201)
-            ->assertJsonPath('data.format', 'DOCX')
-            ->assertJsonPath('data.engine', 'PHPWord')
-            ->assertJsonPath('data.status', 'Completado');
-
-        $docId = $genDocx->json('data.id');
-
-        // 2. Authorized binary download
-        $download = $this->actingAs($admin, 'sanctum')
-            ->get("/api/documents/{$docId}/download");
-        $download->assertOk();
-
-        // 3. Requesting PDF when iLovePDF is unconfigured must return 503 with honest error
-        $genPdf = $this->actingAs($admin, 'sanctum')
-            ->postJson('/api/documents/generate', [
-                'templateId' => $templateId,
-                'format' => 'PDF',
-            ]);
-
-        $genPdf->assertStatus(503)
-            ->assertJsonPath('data.status', 'Error');
+        $genDocx->assertStatus(422)
+            ->assertJsonPath('message', 'La plantilla Word no tiene archivo físico. Edítela y vuelva a cargar el DOCX original.');
     }
 
     public function test_ilovepdf_service_validates_official_server_domains_against_ssrf(): void

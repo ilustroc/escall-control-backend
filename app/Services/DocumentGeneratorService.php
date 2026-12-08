@@ -4,9 +4,9 @@ namespace App\Services;
 
 use App\Models\DocumentTemplate;
 use Illuminate\Support\Facades\Storage;
-use PhpOffice\PhpWord\IOFactory;
-use PhpOffice\PhpWord\PhpWord;
+use PhpOffice\PhpWord\Settings;
 use PhpOffice\PhpWord\TemplateProcessor;
+use RuntimeException;
 
 /**
  * Motor documental basado en PHPWord (almacenamiento privado en storage/app/private).
@@ -34,7 +34,7 @@ class DocumentGeneratorService
     public function extractVariables(string $fullPath): array
     {
         if (! file_exists($fullPath)) {
-            return [];
+            throw new RuntimeException('El archivo Word de la plantilla no existe.');
         }
 
         $processor = new TemplateProcessor($fullPath);
@@ -48,8 +48,7 @@ class DocumentGeneratorService
 
     /**
      * Genera un archivo .docx en almacenamiento privado.
-     * Si la plantilla tiene un .docx físico almacenado, usa PHPWord TemplateProcessor;
-     * en caso contrario genera un DOCX corporativo válido con PHPWord.
+     * Conserva el diseño original usando PHPWord TemplateProcessor.
      */
     public function generateDocx(
         DocumentTemplate $template,
@@ -74,34 +73,23 @@ class DocumentGeneratorService
             }
         }
 
-        if ($template->storage_path && Storage::disk('local')->exists($template->storage_path)) {
-            $templateFullPath = Storage::disk('local')->path($template->storage_path);
-            $processor = new TemplateProcessor($templateFullPath);
-            foreach ($cleanVars as $k => $v) {
-                $processor->setValue($k, $v);
-            }
-            $processor->saveAs($fullOutPath);
-
-            return $relativePath;
+        if (! $template->storage_path || ! Storage::disk('local')->exists($template->storage_path)) {
+            throw new RuntimeException('La plantilla Word no tiene archivo físico. Edítela y vuelva a cargar el DOCX original.');
         }
 
-        // Generación corporativa base mediante PHPWord
-        $phpWord = new PhpWord();
-        $section = $phpWord->addSection();
-        $section->addText('ESCALL PERÚ — ESCALL CONTROL', ['bold' => true, 'size' => 15, 'color' => '0035C8']);
-        $section->addText($template->name, ['bold' => true, 'size' => 13, 'color' => '0F172A']);
-        $section->addText("Código: {$docCode} | Tipo: {$template->document_type} | Versión: v{$template->current_version}", ['size' => 9, 'color' => '64748B']);
-        $section->addTextBreak(1);
-
-        foreach ($cleanVars as $k => $v) {
-            $label = self::AUTHORIZED_VARIABLES[$k] ?? $k;
-            $textRun = $section->addTextRun();
-            $textRun->addText("{$label}: ", ['bold' => true, 'size' => 10]);
-            $textRun->addText($v, ['size' => 10]);
+        $processor = new TemplateProcessor(Storage::disk('local')->path($template->storage_path));
+        $missing = array_diff($processor->getVariables(), array_keys($cleanVars));
+        if ($missing !== []) {
+            throw new RuntimeException('Variables sin resolver en la plantilla: '.implode(', ', $missing));
         }
-
-        $writer = IOFactory::createWriter($phpWord, 'Word2007');
-        $writer->save($fullOutPath);
+        Settings::setOutputEscapingEnabled(true);
+        foreach ($cleanVars as $key => $value) {
+            $processor->setValue($key, $value);
+        }
+        if ($processor->getVariables() !== []) {
+            throw new RuntimeException('Quedaron variables sin sustituir en el archivo Word.');
+        }
+        $processor->saveAs($fullOutPath);
 
         return $relativePath;
     }

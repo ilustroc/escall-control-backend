@@ -15,6 +15,7 @@ use App\Services\DocumentGeneratorService;
 use App\Services\ILovePdfService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
@@ -47,21 +48,18 @@ class DocumentController extends Controller
             'name' => 'required|string|max:160',
             'description' => 'nullable|string',
             'documentType' => 'required|string|max:100',
-            'file' => 'nullable|file|mimes:docx|max:5120',
+            'file' => 'required|file|mimes:docx|max:5120',
         ]);
 
-        $storagePath = null;
-        $fileName = strtolower($validated['code']).'_v1.0.docx';
-        $detectedVars = ['${cliente_nombre}', '${cliente_dni}', '${fecha_generacion}'];
+        $uploaded = $request->file('file');
+        $fileName = $uploaded->getClientOriginalName();
+        $storagePath = $uploaded->store('documents/templates', 'local');
+        try {
+            $detectedVars = $this->generator->extractVariables(Storage::disk('local')->path($storagePath));
+        } catch (Throwable $e) {
+            Storage::disk('local')->delete($storagePath);
 
-        if ($request->hasFile('file')) {
-            $uploaded = $request->file('file');
-            $fileName = $uploaded->getClientOriginalName();
-            $storagePath = $uploaded->store('documents/templates', 'local');
-            $extracted = $this->generator->extractVariables(Storage::disk('local')->path($storagePath));
-            if (! empty($extracted)) {
-                $detectedVars = $extracted;
-            }
+            return response()->json(['message' => 'El DOCX no se pudo leer: '.$e->getMessage()], Response::HTTP_UNPROCESSABLE_ENTITY);
         }
 
         $template = DocumentTemplate::create([
@@ -111,15 +109,57 @@ class DocumentController extends Controller
             'description' => 'nullable|string',
             'documentType' => 'sometimes|string|max:100',
             'active' => 'sometimes|boolean',
+            'file' => 'sometimes|file|mimes:docx|max:5120',
         ]);
 
-        $template->update(array_filter([
+        $storagePath = null;
+        $detectedVars = [];
+        if ($request->hasFile('file')) {
+            $storagePath = $request->file('file')->store('documents/templates', 'local');
+            try {
+                $detectedVars = $this->generator->extractVariables(Storage::disk('local')->path($storagePath));
+            } catch (Throwable $e) {
+                Storage::disk('local')->delete($storagePath);
+
+                return response()->json(['message' => 'El DOCX no se pudo leer: '.$e->getMessage()], Response::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        $changes = array_filter([
             'name' => $validated['name'] ?? null,
             'description' => $validated['description'] ?? null,
             'document_type' => $validated['documentType'] ?? null,
             'active' => array_key_exists('active', $validated) ? $validated['active'] : null,
             'responsible_user_id' => $request->user()->id,
-        ], static fn ($v) => $v !== null));
+        ], static fn ($v) => $v !== null);
+        if ($storagePath !== null) {
+            $version = number_format((float) $template->current_version + 0.1, 1, '.', '');
+            $changes['storage_path'] = $storagePath;
+            $changes['file_name'] = $request->file('file')->getClientOriginalName();
+            $changes['current_version'] = $version;
+        }
+        DB::transaction(function () use ($template, $changes, $storagePath, $detectedVars, $request): void {
+            $template->update($changes);
+            if ($storagePath === null) {
+                return;
+            }
+            DocumentTemplateVersion::create([
+                'document_template_id' => $template->id,
+                'version' => $changes['current_version'],
+                'file_name' => $changes['file_name'],
+                'storage_path' => $storagePath,
+                'notes' => 'Archivo Word reemplazado.',
+                'author_user_id' => $request->user()->id,
+            ]);
+            $template->variables()->delete();
+            foreach ($detectedVars as $varKey) {
+                DocumentTemplateVariable::create([
+                    'document_template_id' => $template->id,
+                    'variable_key' => $varKey,
+                    'is_authorized' => true,
+                ]);
+            }
+        });
 
         return response()->json([
             'data' => $this->formatTemplate($template->load(['responsibleUser', 'versions.author', 'variables'])),
@@ -141,6 +181,19 @@ class DocumentController extends Controller
         ]);
     }
 
+    public function downloadTemplate(int $id, Request $request)
+    {
+        if (! $request->user()->isAdmin() && ! $request->user()->isSupervisor()) {
+            return response()->json(['message' => 'Acceso restringido.'], Response::HTTP_FORBIDDEN);
+        }
+        $template = DocumentTemplate::findOrFail($id);
+        if (! $template->storage_path || ! Storage::disk('local')->exists($template->storage_path)) {
+            return response()->json(['message' => 'El archivo Word original no está disponible.'], Response::HTTP_NOT_FOUND);
+        }
+
+        return Storage::disk('local')->download($template->storage_path, $template->file_name);
+    }
+
     public function preview(Request $request): JsonResponse
     {
         if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
@@ -150,11 +203,12 @@ class DocumentController extends Controller
         $validated = $request->validate([
             'templateId' => 'required|integer|exists:document_templates,id',
             'clientId' => 'nullable|integer|exists:clients,id',
+            'synthetic' => 'sometimes|boolean',
         ]);
 
         $template = DocumentTemplate::findOrFail($validated['templateId']);
-        $client = isset($validated['clientId']) ? Client::with('accounts.portfolio', 'payments')->find($validated['clientId']) : null;
-        $vars = $this->buildAuthorizedVariables($client, $request->user()->name);
+        $client = ! ($validated['synthetic'] ?? false) && isset($validated['clientId']) ? Client::with('accounts.portfolio', 'payments')->find($validated['clientId']) : null;
+        $vars = ($validated['synthetic'] ?? false) ? $this->syntheticVariables() : $this->buildAuthorizedVariables($client, $request->user()->name);
 
         return response()->json([
             'data' => [
@@ -168,35 +222,39 @@ class DocumentController extends Controller
 
     public function generate(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'templateId' => 'required|integer|exists:document_templates,id',
-            'clientId' => 'nullable|integer|exists:clients,id',
-            'format' => 'sometimes|in:DOCX,PDF',
-        ]);
-
-        $template = DocumentTemplate::findOrFail($validated['templateId']);
-        $format = $validated['format'] ?? 'DOCX';
-
         if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
             return $denied;
         }
-
-        if ($format === 'PDF'
+        if ($request->input('format') === 'PDF' && ! $request->boolean('synthetic')
             && (config('escall.data_source') === 'production_readonly' || app()->environment('production'))
-            && ! config('escall.allow_external_pii_transfer', false)
-        ) {
+            && ! config('escall.allow_external_pii_transfer', false)) {
             return response()->json([
                 'message' => 'El envío de documentos con información personal o financiera a iLovePDF está bloqueado hasta contar con autorización empresarial expresa (ESCALL_ALLOW_EXTERNAL_PII_TRANSFER).',
             ], Response::HTTP_FORBIDDEN);
         }
-        $client = isset($validated['clientId'])
+        $validated = $request->validate([
+            'templateId' => 'required|integer|exists:document_templates,id',
+            'clientId' => 'required_unless:synthetic,true|nullable|integer|exists:clients,id',
+            'format' => 'required|in:DOCX,PDF',
+            'synthetic' => 'sometimes|boolean',
+        ]);
+
+        $template = DocumentTemplate::findOrFail($validated['templateId']);
+        $format = $validated['format'];
+
+        $synthetic = (bool) ($validated['synthetic'] ?? false);
+        $client = ! $synthetic && isset($validated['clientId'])
             ? Client::with('accounts.portfolio', 'accounts.assignments.advisor', 'payments')->find($validated['clientId'])
             : null;
 
-        $vars = $this->buildAuthorizedVariables($client, $request->user()->name);
+        $vars = $synthetic ? $this->syntheticVariables() : $this->buildAuthorizedVariables($client, $request->user()->name);
         $code = 'DOC-'.now('America/Lima')->format('Y').'-'.str_pad((string) (GeneratedDocument::count() + 1), 4, '0', STR_PAD_LEFT);
 
-        $docxRelativePath = $this->generator->generateDocx($template, $code, $vars);
+        try {
+            $docxRelativePath = $this->generator->generateDocx($template, $code, $vars);
+        } catch (Throwable $e) {
+            return response()->json(['message' => $e->getMessage()], Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
 
         $generated = GeneratedDocument::create([
             'code' => $code,
@@ -308,9 +366,32 @@ class DocumentController extends Controller
             return response()->json(['message' => 'Archivo no disponible en almacenamiento privado.'], Response::HTTP_NOT_FOUND);
         }
 
-        $ext = strtolower($doc->format);
+        $ext = strtolower((string) $request->query('format', $doc->format));
+        if (! in_array($ext, ['docx', 'pdf'], true)) {
+            return response()->json(['message' => 'Formato no válido.'], Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        $path = "documents/generated/{$doc->code}.{$ext}";
+        if (! Storage::disk('local')->exists($path)) {
+            return response()->json(['message' => 'Este formato no está disponible para el documento.'], Response::HTTP_NOT_FOUND);
+        }
 
-        return Storage::disk('local')->download($doc->storage_path, "{$doc->code}.{$ext}");
+        return Storage::disk('local')->download($path, "{$doc->code}.{$ext}");
+    }
+
+    protected function syntheticVariables(): array
+    {
+        return [
+            '${cliente_nombre}' => 'Cliente de prueba & Cía.',
+            '${cliente_dni}' => '00000000',
+            '${operacion}' => 'OPERACION-DEMO-001',
+            '${cartera}' => 'Cartera de prueba',
+            '${asesor}' => 'Asesor de prueba',
+            '${saldo_pendiente}' => 'S/ 100.00',
+            '${monto_pagado}' => 'S/ 25.00',
+            '${fecha_pago}' => now('America/Lima')->format('d/m/Y'),
+            '${fecha_generacion}' => now('America/Lima')->format('d/m/Y H:i'),
+            '${usuario_generador}' => 'Usuario de prueba',
+        ];
     }
 
     protected function buildAuthorizedVariables(?Client $client, string $generatorName): array
@@ -342,6 +423,7 @@ class DocumentController extends Controller
             'description' => $t->description ?? '',
             'documentType' => $t->document_type,
             'fileName' => $t->file_name,
+            'fileExists' => (bool) ($t->storage_path && Storage::disk('local')->exists($t->storage_path)),
             'version' => $t->current_version,
             'createdAt' => $t->created_at?->toDateString(),
             'updatedAt' => $t->updated_at?->toDateString(),

@@ -145,6 +145,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/templates', [DocumentController::class, 'listTemplates']);
         Route::post('/templates', [DocumentController::class, 'storeTemplate']);
         Route::put('/templates/{id}', [DocumentController::class, 'updateTemplate']);
+        Route::get('/templates/{id}/download', [DocumentController::class, 'downloadTemplate']);
         Route::get('/templates/{id}/versions', [DocumentController::class, 'templateVersions']);
 
         // Administración de integraciones API externas y operativas (solo Administrador, rate-limited)
