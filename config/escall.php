@@ -30,6 +30,7 @@ return [
     |                              hasta contar con autorización empresarial expresa.
     */
     'allow_operational_writes' => filter_var(env('ESCALL_ALLOW_OPERATIONAL_WRITES', false), FILTER_VALIDATE_BOOLEAN),
+    'allow_manual_interactions' => filter_var(env('ESCALL_ALLOW_MANUAL_INTERACTIONS', false), FILTER_VALIDATE_BOOLEAN),
     'allow_external_pii_transfer' => filter_var(env('ESCALL_ALLOW_EXTERNAL_PII_TRANSFER', false), FILTER_VALIDATE_BOOLEAN),
 
     /*

@@ -18,7 +18,9 @@ class Interaction extends Model
         'source_fingerprint',
         'managed_at',
         'client_id',
+        'client_account_id',
         'advisor_id',
+        'created_by_user_id',
         'portfolio_id',
         'contact_result_id',
         'document_number',
@@ -30,10 +32,12 @@ class Interaction extends Model
         'result_type_raw',
         'commitment_date_raw',
         'commitment_amount_raw',
+        'next_call_at',
         'advisor_name_raw',
         'portfolio_code_raw',
         'source_system',
         'is_valid',
+        'is_demo',
     ];
 
     protected function casts(): array
@@ -41,9 +45,11 @@ class Interaction extends Model
         return [
             'managed_at' => 'datetime',
             'commitment_date_raw' => 'date',
-            'commitment_amount_raw' => 'decimal:2',
+            'commitment_amount_raw' => 'decimal:6',
+            'next_call_at' => 'datetime',
             'duration_seconds' => 'integer',
             'is_valid' => 'boolean',
+            'is_demo' => 'boolean',
         ];
     }
 
@@ -55,6 +61,16 @@ class Interaction extends Model
     public function client(): BelongsTo
     {
         return $this->belongsTo(Client::class);
+    }
+
+    public function clientAccount(): BelongsTo
+    {
+        return $this->belongsTo(ClientAccount::class);
+    }
+
+    public function createdBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'created_by_user_id');
     }
 
     public function advisor(): BelongsTo

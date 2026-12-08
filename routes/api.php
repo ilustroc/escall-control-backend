@@ -59,8 +59,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/clients', [ClientController::class, 'index']);
     Route::get('/clients/{id}', [ClientController::class, 'show']);
 
-    // Gestiones operativas (alimentadas del CRM y homologadas)
+    // Gestiones operativas (paginación server-side, exportación CSV y registro manual controlado)
     Route::get('/interactions', [InteractionController::class, 'index']);
+    Route::get('/interactions/export', [InteractionController::class, 'export']);
+    Route::post('/interactions', [InteractionController::class, 'store'])->middleware('throttle:60,1');
 
     // Dashboard KPIs y evolución
     Route::get('/dashboard/kpis', [DashboardController::class, 'kpis']);

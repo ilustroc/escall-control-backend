@@ -44,9 +44,10 @@ class DashboardController extends Controller
 
         $from = $request->query('from');
         $to = $request->query('to');
-        $includeDemo = $request->has('include_demo')
-            ? $request->boolean('include_demo')
-            : (app()->environment('testing') || ! Client::where('is_demo', false)->exists());
+        $includeDemo = ! app()->environment('production')
+            && ($request->has('include_demo')
+                ? $request->boolean('include_demo')
+                : (app()->environment('testing') || ! Client::where('is_demo', false)->exists()));
 
         // 1. Clientes Asignados y Cuentas
         $assignedClientsQuery = Client::query();

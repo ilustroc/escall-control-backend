@@ -8,6 +8,7 @@ use App\Models\ContactGroup;
 use App\Models\ContactResult;
 use App\Models\Portfolio;
 use App\Services\Production\ProductionReadRepository;
+use App\Support\OfficialTypificationCatalog;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -86,12 +87,24 @@ class CatalogController extends Controller
     /**
      * Retorna los 4 grupos y las 15 tipificaciones oficiales.
      */
-    public function tipificaciones(): JsonResponse
+    public function tipificaciones(Request $request): JsonResponse
     {
         if ($this->prodRead->isProductionReadOnlyMode()) {
             return response()->json([
                 'data' => $this->prodRead->getTipificaciones(),
                 'meta' => ['source' => 'production_readonly'],
+            ]);
+        }
+
+        if ($request->boolean('official', false)) {
+            $codeToId = ContactResult::whereIn('code', array_keys(OfficialTypificationCatalog::PALETTE))
+                ->pluck('id', 'code')
+                ->map(fn ($v) => (int) $v)
+                ->all();
+
+            return response()->json([
+                'data' => OfficialTypificationCatalog::groupedForApi($codeToId),
+                'meta' => ['source' => 'official_palette_17'],
             ]);
         }
         $groups = ContactGroup::with(['results' => function ($q) {

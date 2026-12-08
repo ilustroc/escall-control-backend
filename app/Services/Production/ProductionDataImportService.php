@@ -3,6 +3,7 @@
 namespace App\Services\Production;
 
 use App\Services\DatabaseGuard;
+use App\Support\OfficialTypificationCatalog;
 use Carbon\Carbon;
 use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\Cache;
@@ -1247,7 +1248,12 @@ class ProductionDataImportService
                         } else {
                             $stats['inserted']++;
                         }
-                        if ($tipResolved['generates_promise'] && $commitmentDate !== null && $commitmentAmount !== null) {
+                        $officialCodeForPromise = OfficialTypificationCatalog::resolveCode($tipRaw);
+                    if (
+                        ($tipResolved['generates_promise'] || OfficialTypificationCatalog::isBackedPromise($officialCodeForPromise, $tipRaw))
+                        && $commitmentDate !== null
+                        && $commitmentAmount !== null
+                    ) {
                             $stats['promises_upserted']++;
                         }
                         continue;
@@ -1293,7 +1299,12 @@ class ProductionDataImportService
                         $stats['inserted']++;
                     }
 
-                    if ($tipResolved['generates_promise'] && $commitmentDate !== null && $commitmentAmount !== null) {
+                    $officialCodeForPromise = OfficialTypificationCatalog::resolveCode($tipRaw);
+                    if (
+                        ($tipResolved['generates_promise'] || OfficialTypificationCatalog::isBackedPromise($officialCodeForPromise, $tipRaw))
+                        && $commitmentDate !== null
+                        && $commitmentAmount !== null
+                    ) {
                         $existingPromise = $this->targetDb()->table('payment_promises')
                             ->where('interaction_id', $interactionId)
                             ->first();

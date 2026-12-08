@@ -35,6 +35,7 @@ class HealthController extends Controller
             'brevoConfigured' => $brevo->isConfigured(),
             'dataSource' => (string) config('escall.data_source', 'local'),
             'syncSchedulerEnabled' => (bool) config('escall.sync_scheduler_enabled', false),
+            'allowManualInteractions' => (bool) config('escall.allow_manual_interactions', false),
             'timestamp' => now('America/Lima')->toIso8601String(),
         ]);
     }
