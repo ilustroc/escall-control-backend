@@ -10,6 +10,7 @@ use App\Support\OfficialTypificationCatalog;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -22,6 +23,26 @@ use Illuminate\Support\Facades\DB;
 class DashboardController extends Controller
 {
     public function kpis(Request $request): JsonResponse
+    {
+        if ($denied = AdvisorScopeGuard::denyIfUnauthorized($request->user())) {
+            return $denied;
+        }
+        if (! app()->environment('production')) {
+            return $this->computeKpis($request);
+        }
+        $filters = $request->query();
+        ksort($filters);
+        $key = 'dashboard:v2:'.hash('sha256', json_encode([
+            config('database.default'), config('escall.data_source'),
+            $request->user()->id, $request->user()->role_id, $request->user()->advisor_id,
+            now('America/Lima')->toDateString(), $filters,
+        ]));
+        $payload = Cache::remember($key, 15, fn () => $this->computeKpis($request)->getData(true));
+
+        return response()->json($payload);
+    }
+
+    protected function computeKpis(Request $request): JsonResponse
     {
         $user = $request->user();
         if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
@@ -149,7 +170,7 @@ class DashboardController extends Controller
         }
 
         $accAgg = (clone $assignedAccountsBase)
-            ->selectRaw('COUNT(DISTINCT ca.client_id) AS assigned_clients, COUNT(DISTINCT ca.id) AS assigned_accounts, COALESCE(SUM(ca.total_debt), 0) AS total_debt')
+            ->selectRaw('COUNT(DISTINCT ca.client_id) AS assigned_clients, COUNT(*) AS assigned_accounts, COALESCE(SUM(ca.total_debt), 0) AS total_debt')
             ->first();
 
         $totalAssignedCustomers = (int) ($accAgg->assigned_clients ?? 0);
@@ -201,11 +222,10 @@ class DashboardController extends Controller
             ->whereNotNull('i.client_id');
 
         if ($totalAssignedCustomers > 0) {
-            $managedQuery->whereExists(function ($sub) use ($periodId, $advisorId, $portfolioId, $includeDemo) {
-                $sub->select(DB::raw(1))
+            $managedQuery->whereIn('i.client_id', function ($sub) use ($periodId, $advisorId, $portfolioId, $includeDemo) {
+                $sub->select('ca2.client_id')
                     ->from('client_accounts as ca2')
-                    ->join('assignments as asg2', 'asg2.client_account_id', '=', 'ca2.id')
-                    ->whereColumn('ca2.client_id', 'i.client_id');
+                    ->join('assignments as asg2', 'asg2.client_account_id', '=', 'ca2.id');
                 if ($periodId) {
                     $sub->where('asg2.assignment_period_id', $periodId);
                 }
