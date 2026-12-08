@@ -5,167 +5,225 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AssignmentPeriod;
 use App\Models\Client;
-use App\Models\ClientAccount;
-use App\Models\Interaction;
-use App\Models\Payment;
-use App\Models\PaymentPromise;
-use App\Models\Portfolio;
 use App\Services\AdvisorScopeGuard;
+use App\Support\OfficialTypificationCatalog;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
+/**
+ * Dashboard operativo optimizado mediante agregaciones SQL puras (COUNT, COUNT DISTINCT,
+ * SUM, GROUP BY, subconsultas e índices). Nunca carga colecciones completas en memoria PHP.
+ *
+ * Fórmula oficial de contactabilidad:
+ *   contactabilityPercent = totalInteractions > 0 ? round((effectiveContactCount / totalInteractions) * 100, 1) : 0.0
+ */
 class DashboardController extends Controller
 {
-    /**
-     * Calcula los KPIs operacionales del Dashboard según las reglas documentadas.
-     * Soporta filtros de periodo, cartera y asesor con aislamiento estricto de roles.
-     */
     public function kpis(Request $request): JsonResponse
     {
         $user = $request->user();
         if ($denied = AdvisorScopeGuard::denyIfUnauthorized($user)) {
             return $denied;
         }
+
         $isAdvisor = $user->isAdvisor();
         $advisorId = $isAdvisor ? $user->advisor_id : $request->query('advisor_id');
+        if ($advisorId === 'todos' || $advisorId === 'ALL' || $advisorId === '') {
+            $advisorId = null;
+        }
+
         $portfolioId = $request->query('portfolio_id');
-        if ($portfolioId === 'todos') {
+        if ($portfolioId === 'todos' || $portfolioId === 'ALL' || $portfolioId === '') {
             $portfolioId = null;
         }
 
-        $periodCode = $request->query('period', '202611');
-        if ($periodCode === 'todos') {
-            $periodCode = null;
+        $includeDemo = ! app()->environment('production')
+            && ($request->has('include_demo')
+                ? $request->boolean('include_demo')
+                : ! Client::where('is_demo', false)->exists());
+
+        // Catálogo real de períodos disponibles
+        $availablePeriods = AssignmentPeriod::orderByDesc('code')
+            ->get(['id', 'code', 'name', 'start_date', 'end_date', 'is_active'])
+            ->map(fn (AssignmentPeriod $p) => [
+                'id' => (string) $p->id,
+                'code' => $p->code,
+                'name' => $p->name,
+                'isActive' => (bool) $p->is_active,
+            ])->values()->all();
+
+        // Resolución dinámica del período (sin hardcodear 202611 ni ampliar silenciosamente si no existe)
+        $requestedPeriod = $request->query('period');
+        $period = null;
+        $periodNotFound = false;
+
+        if ($requestedPeriod === 'todos' || $requestedPeriod === 'ALL') {
+            $period = null;
+        } elseif ($requestedPeriod !== null && $requestedPeriod !== '') {
+            $period = AssignmentPeriod::where('code', trim((string) $requestedPeriod))->first();
+            if (! $period) {
+                $periodNotFound = true;
+            }
+        } else {
+            if (! $includeDemo) {
+                $period = AssignmentPeriod::where('is_active', true)
+                    ->whereExists(function ($q) {
+                        $q->select(DB::raw(1))
+                            ->from('assignments as asg')
+                            ->join('client_accounts as ca', 'ca.id', '=', 'asg.client_account_id')
+                            ->whereColumn('asg.assignment_period_id', 'assignment_periods.id')
+                            ->where('ca.is_demo', false);
+                    })
+                    ->orderByDesc('code')
+                    ->first();
+            }
+            $period = $period
+                ?? AssignmentPeriod::where('is_active', true)->orderByDesc('code')->first()
+                ?? AssignmentPeriod::orderByDesc('code')->first();
         }
 
-        $period = $periodCode ? AssignmentPeriod::where('code', $periodCode)->first() : null;
         $periodId = $period?->id;
 
         $from = $request->query('from');
         $to = $request->query('to');
-        $includeDemo = ! app()->environment('production')
-            && ($request->has('include_demo')
-                ? $request->boolean('include_demo')
-                : (app()->environment('testing') || ! Client::where('is_demo', false)->exists()));
+        $fromDt = null;
+        $toDt = null;
 
-        // 1. Clientes Asignados y Cuentas
-        $assignedClientsQuery = Client::query();
-        if (! $includeDemo) {
-            $assignedClientsQuery->where('is_demo', false);
-        }
-
-        if ($advisorId) {
-            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($advisorId, $periodId, $includeDemo) {
-                $q->where('advisor_id', $advisorId);
-                if (! $includeDemo) {
-                    $q->where('is_demo', false);
-                }
-                if ($periodId) {
-                    $q->where('assignment_period_id', $periodId);
-                }
-            });
-        } elseif ($periodId) {
-            $assignedClientsQuery->whereHas('accounts.assignments', function ($q) use ($periodId, $includeDemo) {
-                if (! $includeDemo) {
-                    $q->where('is_demo', false);
-                }
-                $q->where('assignment_period_id', $periodId);
-            });
-        }
-
-        if ($portfolioId) {
-            $assignedClientsQuery->whereHas('accounts', function ($q) use ($portfolioId, $includeDemo) {
-                if (! $includeDemo) {
-                    $q->where('is_demo', false);
-                }
-                $q->where('portfolio_id', $portfolioId);
-            });
-        }
-
-        $assignedClientIds = $assignedClientsQuery->pluck('id')->toArray();
-        $totalAssignedCustomers = count($assignedClientIds);
-
-        // Cuentas y Deuda Asignada
-        $accountsQuery = ClientAccount::query();
-        if (! $includeDemo) {
-            $accountsQuery->where('is_demo', false);
-        }
-
-        if ($advisorId) {
-            $accountsQuery->whereHas('assignments', function ($q) use ($advisorId, $periodId, $includeDemo) {
-                $q->where('advisor_id', $advisorId);
-                if (! $includeDemo) {
-                    $q->where('is_demo', false);
-                }
-                if ($periodId) {
-                    $q->where('assignment_period_id', $periodId);
-                }
-            });
-        } elseif ($periodId) {
-            $accountsQuery->whereHas('assignments', function ($q) use ($periodId, $includeDemo) {
-                if (! $includeDemo) {
-                    $q->where('is_demo', false);
-                }
-                $q->where('assignment_period_id', $periodId);
-            });
-        }
-
-        if ($portfolioId) {
-            $accountsQuery->where('portfolio_id', $portfolioId);
-        }
-
-        $totalAssignedAccounts = (clone $accountsQuery)->count();
-        $totalDebtAssigned = (float) ((clone $accountsQuery)->sum('total_debt') ?? 0);
-
-        // 2. Gestiones Realizadas (Interactions)
-        $interactionsQuery = Interaction::query()->where('is_valid', true);
-        if (! $includeDemo) {
-            $interactionsQuery->where('is_demo', false);
-        }
-
-        if ($advisorId) {
-            $interactionsQuery->where('advisor_id', $advisorId);
-        }
-        if ($portfolioId) {
-            $interactionsQuery->where('portfolio_id', $portfolioId);
-        }
         if ($from) {
             try {
-                $interactionsQuery->where('managed_at', '>=', Carbon::parse($from)->startOfDay());
-            } catch (\Exception) {}
+                $fromDt = Carbon::parse((string) $from)->startOfDay()->toDateTimeString();
+            } catch (\Throwable) {
+            }
         } elseif ($period) {
-            $interactionsQuery->where('managed_at', '>=', Carbon::parse($period->start_date)->startOfDay());
+            $fromDt = Carbon::parse($period->start_date)->startOfDay()->toDateTimeString();
         }
 
         if ($to) {
             try {
-                $interactionsQuery->where('managed_at', '<=', Carbon::parse($to)->endOfDay());
-            } catch (\Exception) {}
+                $toDt = Carbon::parse((string) $to)->endOfDay()->toDateTimeString();
+            } catch (\Throwable) {
+            }
         } elseif ($period) {
-            $interactionsQuery->where('managed_at', '<=', Carbon::parse($period->end_date)->endOfDay());
+            $toDt = Carbon::parse($period->end_date)->endOfDay()->toDateTimeString();
         }
 
-        $allInteractions = (clone $interactionsQuery)->with(['contactResult.group'])->get();
-        $totalInteractions = $allInteractions->count();
-
-        // 3. Clientes Gestionados (únicos que tienen gestiones dentro del universo asignado)
-        $managedClientIdsFromInteractions = (clone $interactionsQuery)
-            ->whereNotNull('client_id')
-            ->distinct()
-            ->pluck('client_id')
-            ->toArray();
-
-        if (!empty($assignedClientIds)) {
-            $managedClientIds = array_values(array_intersect($assignedClientIds, $managedClientIdsFromInteractions));
-            $managedCustomers = count($managedClientIds);
-        } else {
-            $managedCustomers = count($managedClientIdsFromInteractions);
+        // Si se solicitó un período explícito que no existe, devolver respuesta vacía controlada (nunca todo el histórico)
+        if ($periodNotFound) {
+            return response()->json([
+                'data' => $this->emptyDashboardPayload((string) $requestedPeriod, true, $availablePeriods),
+            ]);
         }
 
+        // 1. Clientes registrados totales (distinto de clientes asignados)
+        $registeredClientsQuery = DB::table('clients');
+        if (! $includeDemo) {
+            $registeredClientsQuery->where('is_demo', false);
+        }
+        $totalRegisteredClients = (int) $registeredClientsQuery->count();
+
+        // 2. Clientes asignados, cuentas asignadas y deuda asignada mediante SQL puro (sin pluck)
+        $assignedAccountsBase = DB::table('client_accounts as ca')
+            ->join('clients as c', 'c.id', '=', 'ca.client_id')
+            ->whereExists(function ($sub) use ($periodId, $advisorId, $includeDemo) {
+                $sub->select(DB::raw(1))
+                    ->from('assignments as asg')
+                    ->whereColumn('asg.client_account_id', 'ca.id');
+                if ($periodId) {
+                    $sub->where('asg.assignment_period_id', $periodId);
+                }
+                if ($advisorId) {
+                    $sub->where('asg.advisor_id', $advisorId);
+                }
+                if (! $includeDemo) {
+                    $sub->where('asg.is_demo', false);
+                }
+            });
+
+        if (! $includeDemo) {
+            $assignedAccountsBase->where('ca.is_demo', false)->where('c.is_demo', false);
+        }
+        if ($portfolioId) {
+            $assignedAccountsBase->where('ca.portfolio_id', $portfolioId);
+        }
+
+        $accAgg = (clone $assignedAccountsBase)
+            ->selectRaw('COUNT(DISTINCT ca.client_id) AS assigned_clients, COUNT(DISTINCT ca.id) AS assigned_accounts, COALESCE(SUM(ca.total_debt), 0) AS total_debt')
+            ->first();
+
+        $totalAssignedCustomers = (int) ($accAgg->assigned_clients ?? 0);
+        $totalAssignedAccounts = (int) ($accAgg->assigned_accounts ?? 0);
+        $totalDebtAssigned = round((float) ($accAgg->total_debt ?? 0), 2);
+
+        // 3. Gestiones y desglose por los 3 tipos de contacto oficiales en una sola consulta SQL
+        $interactionsBase = DB::table('interactions as i')
+            ->where('i.is_valid', true);
+        if (! $includeDemo) {
+            $interactionsBase->where('i.is_demo', false);
+        }
+        if ($advisorId) {
+            $interactionsBase->where('i.advisor_id', $advisorId);
+        }
+        if ($portfolioId) {
+            $interactionsBase->where('i.portfolio_id', $portfolioId);
+        }
+        if ($fromDt) {
+            $interactionsBase->where('i.managed_at', '>=', $fromDt);
+        }
+        if ($toDt) {
+            $interactionsBase->where('i.managed_at', '<=', $toDt);
+        }
+
+        $intAgg = (clone $interactionsBase)
+            ->leftJoin('contact_results as cr', 'cr.id', '=', 'i.contact_result_id')
+            ->leftJoin('contact_groups as cg', 'cg.id', '=', 'cr.contact_group_id')
+            ->selectRaw("
+                COUNT(*) AS total_interactions,
+                SUM(CASE WHEN i.client_id IS NOT NULL THEN 1 ELSE 0 END) AS linked_count,
+                SUM(CASE WHEN i.client_id IS NULL THEN 1 ELSE 0 END) AS unlinked_count,
+                SUM(CASE WHEN cr.official_contact_type = 'CONTACTO EFECTIVO' OR (cr.official_contact_type IS NULL AND cg.code = 'CD') THEN 1 ELSE 0 END) AS effective_count,
+                SUM(CASE WHEN cr.official_contact_type = 'CONTACTO NO EFECTIVO' OR (cr.official_contact_type IS NULL AND cg.code = 'CI') THEN 1 ELSE 0 END) AS non_effective_count,
+                SUM(CASE WHEN cr.official_contact_type = 'NO CONTACTO' OR (cr.official_contact_type IS NULL AND cg.code IN ('NC', 'IL')) THEN 1 ELSE 0 END) AS no_contact_count,
+                SUM(CASE WHEN cg.code = 'IL' AND cr.official_contact_type IS NULL THEN 1 ELSE 0 END) AS legacy_il_count
+            ")
+            ->first();
+
+        $totalInteractions = (int) ($intAgg->total_interactions ?? 0);
+        $linkedCount = (int) ($intAgg->linked_count ?? 0);
+        $unlinkedCount = (int) ($intAgg->unlinked_count ?? 0);
+        $effectiveCount = (int) ($intAgg->effective_count ?? 0);
+        $nonEffectiveCount = (int) ($intAgg->non_effective_count ?? 0);
+        $noContactCount = (int) ($intAgg->no_contact_count ?? 0);
+
+        // 4. Clientes gestionados estrictamente dentro del universo asignado (nunca inflado por clientes históricos)
+        $managedQuery = (clone $interactionsBase)
+            ->whereNotNull('i.client_id');
+
+        if ($totalAssignedCustomers > 0) {
+            $managedQuery->whereExists(function ($sub) use ($periodId, $advisorId, $portfolioId, $includeDemo) {
+                $sub->select(DB::raw(1))
+                    ->from('client_accounts as ca2')
+                    ->join('assignments as asg2', 'asg2.client_account_id', '=', 'ca2.id')
+                    ->whereColumn('ca2.client_id', 'i.client_id');
+                if ($periodId) {
+                    $sub->where('asg2.assignment_period_id', $periodId);
+                }
+                if ($advisorId) {
+                    $sub->where('asg2.advisor_id', $advisorId);
+                }
+                if ($portfolioId) {
+                    $sub->where('ca2.portfolio_id', $portfolioId);
+                }
+                if (! $includeDemo) {
+                    $sub->where('ca2.is_demo', false)->where('asg2.is_demo', false);
+                }
+            });
+        }
+
+        $managedCustomers = (int) $managedQuery->distinct('i.client_id')->count('i.client_id');
         $unmanagedCustomers = max(0, $totalAssignedCustomers - $managedCustomers);
 
-        // 4. Cobertura e Intensidad
         $coveragePercent = $totalAssignedCustomers > 0
             ? round(($managedCustomers / $totalAssignedCustomers) * 100, 1)
             : 0.0;
@@ -174,260 +232,258 @@ class DashboardController extends Controller
             ? round($totalInteractions / $managedCustomers, 2)
             : 0.0;
 
-        // 5. Contactabilidad y Distribución de Tipificaciones (CD, CI, IL, NC)
-        $cdCount = 0;
-        $ciCount = 0;
-        $ilCount = 0;
-        $ncCount = 0;
+        $contactabilityPercent = $totalInteractions > 0
+            ? round(($effectiveCount / $totalInteractions) * 100, 1)
+            : 0.0;
 
-        foreach ($allInteractions as $interaction) {
-            $groupId = $interaction->contactResult?->contact_group_id;
-            $code = $interaction->contactResult?->group?->code;
+        $effectivePercent = $contactabilityPercent;
+        $nonEffectivePercent = $totalInteractions > 0 ? round(($nonEffectiveCount / $totalInteractions) * 100, 1) : 0.0;
+        $noContactPercent = $totalInteractions > 0 ? round(($noContactCount / $totalInteractions) * 100, 1) : 0.0;
 
-            if ($groupId === 1 || $code === 'CD') {
-                $cdCount++;
-            } elseif ($groupId === 2 || $code === 'CI') {
-                $ciCount++;
-            } elseif ($groupId === 3 || $code === 'IL') {
-                $ilCount++;
-            } elseif ($groupId === 4 || $code === 'NC') {
-                $ncCount++;
-            }
-        }
-
-        $totalClassified = $cdCount + $ciCount + $ilCount + $ncCount;
-        $contactDenominator = $cdCount + $ciCount + $ncCount;
-        $contactabilityPercent = $contactDenominator > 0
-            ? round((($cdCount + $ciCount) / $contactDenominator) * 100, 1)
-            : ($totalClassified > 0 ? round((($cdCount + $ciCount) / $totalClassified) * 100, 1) : 0.0);
-
-        $cdPercent = $totalClassified > 0 ? round(($cdCount / $totalClassified) * 100, 1) : 0.0;
-        $ciPercent = $totalClassified > 0 ? round(($ciCount / $totalClassified) * 100, 1) : 0.0;
-        $ilPercent = $totalClassified > 0 ? round(($ilCount / $totalClassified) * 100, 1) : 0.0;
-        $ncPercent = $totalClassified > 0 ? round(($ncCount / $totalClassified) * 100, 1) : 0.0;
-
-        // 6. Promesas de Pago (PDP)
-        $promisesQuery = PaymentPromise::query();
+        // 5. Promesas de pago (SQL puro)
+        $promisesBase = DB::table('payment_promises as pp');
         if (! $includeDemo) {
-            $promisesQuery->where('is_demo', false);
+            $promisesBase->where('pp.is_demo', false);
         }
         if ($advisorId) {
-            $promisesQuery->where('advisor_id', $advisorId);
+            $promisesBase->where('pp.advisor_id', $advisorId);
         }
         if ($portfolioId) {
-            $promisesQuery->where('portfolio_id', $portfolioId);
+            $promisesBase->where('pp.portfolio_id', $portfolioId);
         }
-        if ($from) {
-            $promisesQuery->where('promise_date', '>=', $from);
-        } elseif ($period) {
-            $promisesQuery->where('promise_date', '>=', $period->start_date);
+        if ($fromDt) {
+            $promisesBase->where('pp.promise_date', '>=', substr($fromDt, 0, 10));
         }
-        if ($to) {
-            $promisesQuery->where('promise_date', '<=', $to);
-        } elseif ($period) {
-            $promisesQuery->where('promise_date', '<=', $period->end_date);
+        if ($toDt) {
+            $promisesBase->where('pp.promise_date', '<=', substr($toDt, 0, 10));
         }
 
-        $allPromises = (clone $promisesQuery)->get();
-        $pdpCount = $allPromises->count();
-        $pdpTotalAmount = (float) $allPromises->sum('amount');
-        $pdpCompliedCount = $allPromises->where('status', PaymentPromise::STATUS_CUMPLIDA)->count();
-        $pdpCompliedAmount = (float) $allPromises->where('status', PaymentPromise::STATUS_CUMPLIDA)->sum('fulfilled_amount');
+        $pdpAgg = (clone $promisesBase)
+            ->selectRaw("
+                COUNT(*) AS cnt,
+                COALESCE(SUM(pp.amount), 0) AS total_amount,
+                SUM(CASE WHEN pp.status = 'cumplida' THEN 1 ELSE 0 END) AS complied_cnt,
+                COALESCE(SUM(CASE WHEN pp.status = 'cumplida' THEN COALESCE(pp.fulfilled_amount, pp.amount) ELSE 0 END), 0) AS complied_amount,
+                SUM(CASE WHEN pp.status = 'pendiente' THEN 1 ELSE 0 END) AS pending_cnt,
+                SUM(CASE WHEN pp.status = 'vence_hoy' THEN 1 ELSE 0 END) AS due_today_cnt,
+                SUM(CASE WHEN pp.status = 'vencida' THEN 1 ELSE 0 END) AS overdue_cnt,
+                SUM(CASE WHEN pp.status = 'parcialmente_cumplida' THEN 1 ELSE 0 END) AS partial_cnt,
+                SUM(CASE WHEN pp.status = 'anulada' THEN 1 ELSE 0 END) AS cancelled_cnt
+            ")
+            ->first();
 
-        $pdpEvaluable = $allPromises->filter(function ($p) {
-            return in_array($p->status, [PaymentPromise::STATUS_CUMPLIDA, PaymentPromise::STATUS_VENCIDA, 'incumplida']);
-        })->count();
+        $pdpCount = (int) ($pdpAgg->cnt ?? 0);
+        $pdpTotalAmount = round((float) ($pdpAgg->total_amount ?? 0), 2);
+        $pdpCompliedCount = (int) ($pdpAgg->complied_cnt ?? 0);
+        $pdpCompliedAmount = round((float) ($pdpAgg->complied_amount ?? 0), 2);
+        $pdpComplianceRate = $pdpCount > 0 ? round(($pdpCompliedCount / $pdpCount) * 100, 1) : 0.0;
 
-        $pdpComplianceRate = $pdpEvaluable > 0
-            ? round(($pdpCompliedCount / $pdpEvaluable) * 100, 1)
-            : ($pdpCount > 0 ? round(($pdpCompliedCount / $pdpCount) * 100, 1) : 0.0);
+        $promiseStatusDistribution = [
+            ['label' => 'Pendiente', 'value' => (int) ($pdpAgg->pending_cnt ?? 0), 'color' => '#0035C8'],
+            ['label' => 'Vence hoy', 'value' => (int) ($pdpAgg->due_today_cnt ?? 0), 'color' => '#0284C7'],
+            ['label' => 'Cumplida', 'value' => $pdpCompliedCount, 'color' => '#15803D'],
+            ['label' => 'Parcial', 'value' => (int) ($pdpAgg->partial_cnt ?? 0), 'color' => '#D97706'],
+            ['label' => 'Vencida', 'value' => (int) ($pdpAgg->overdue_cnt ?? 0), 'color' => '#DC2626'],
+            ['label' => 'Anulada', 'value' => (int) ($pdpAgg->cancelled_cnt ?? 0), 'color' => '#64748B'],
+        ];
 
-        // 7. Pagos y Conciliaciones
-        $paymentsQuery = Payment::query();
+        // 6. Pagos reales (SQL puro)
+        $paymentsBase = DB::table('payments as pay');
         if (! $includeDemo) {
-            $paymentsQuery->where('is_demo', false);
+            $paymentsBase->where('pay.is_demo', false);
         }
         if ($advisorId) {
-            $paymentsQuery->where('advisor_id', $advisorId);
+            $paymentsBase->where('pay.advisor_id', $advisorId);
         }
         if ($portfolioId) {
-            $paymentsQuery->where('portfolio_id', $portfolioId);
+            $paymentsBase->where('pay.portfolio_id', $portfolioId);
         }
-        if ($from) {
-            $paymentsQuery->where('payment_date', '>=', $from);
-        } elseif ($period) {
-            $paymentsQuery->where('payment_date', '>=', $period->start_date);
+        if ($fromDt) {
+            $paymentsBase->where('pay.payment_date', '>=', substr($fromDt, 0, 10));
         }
-        if ($to) {
-            $paymentsQuery->where('payment_date', '<=', $to);
-        } elseif ($period) {
-            $paymentsQuery->where('payment_date', '<=', $period->end_date);
+        if ($toDt) {
+            $paymentsBase->where('pay.payment_date', '<=', substr($toDt, 0, 10));
         }
 
-        $allPayments = (clone $paymentsQuery)->get();
-        $totalPaidAmount = (float) $allPayments->sum('amount');
-        $customersWithPayment = $allPayments->pluck('client_id')->filter()->unique()->count();
+        $payAgg = (clone $paymentsBase)
+            ->selectRaw('
+                COUNT(*) AS cnt,
+                COUNT(DISTINCT pay.client_id) AS unique_clients,
+                COALESCE(SUM(pay.amount), 0) AS total_amount,
+                SUM(CASE WHEN pay.reconciled = 1 THEN 1 ELSE 0 END) AS rec_cnt,
+                COALESCE(SUM(CASE WHEN pay.reconciled = 1 THEN pay.amount ELSE 0 END), 0) AS rec_amount
+            ')
+            ->first();
 
-        $reconciledPayments = $allPayments->where('reconciled', true);
-        $reconciledCount = $reconciledPayments->count();
-        $reconciledAmount = (float) $reconciledPayments->sum('amount');
+        $paymentsCount = (int) ($payAgg->cnt ?? 0);
+        $customersWithPayment = (int) ($payAgg->unique_clients ?? 0);
+        $totalPaidAmount = round((float) ($payAgg->total_amount ?? 0), 2);
+        $reconciledCount = (int) ($payAgg->rec_cnt ?? 0);
+        $reconciledAmount = round((float) ($payAgg->rec_amount ?? 0), 2);
 
-        // 8. Evolución Horaria (08:00 a 18:00)
-        $hours = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00'];
-        $hourlyMap = [];
-        foreach ($hours as $h) {
-            $hourlyMap[$h] = ['hora' => $h, 'gestiones' => 0, 'contactoDirecto' => 0];
-        }
+        // 7. Evolución diaria y mensual por SQL (compatible MySQL/MariaDB y SQLite)
+        $driver = DB::connection()->getDriverName();
+        $dateExpr = $driver === 'sqlite' ? "strftime('%Y-%m-%d', i.managed_at)" : 'DATE(i.managed_at)';
+        $monthExpr = $driver === 'sqlite' ? "strftime('%Y-%m', i.managed_at)" : "DATE_FORMAT(i.managed_at, '%Y-%m')";
+        $hourExpr = $driver === 'sqlite' ? "strftime('%H', i.managed_at)" : 'HOUR(i.managed_at)';
 
-        foreach ($allInteractions as $interaction) {
-            if (!$interaction->managed_at) continue;
-            $hourKey = $interaction->managed_at->format('H') . ':00';
-            if (isset($hourlyMap[$hourKey])) {
-                $hourlyMap[$hourKey]['gestiones']++;
-                $groupId = $interaction->contactResult?->contact_group_id;
-                if ($groupId === 1) {
-                    $hourlyMap[$hourKey]['contactoDirecto']++;
-                }
-            }
-        }
-        $hourlyEvolution = array_values($hourlyMap);
+        $dailyEvolution = (clone $interactionsBase)
+            ->selectRaw("{$dateExpr} AS day_label, COUNT(*) AS cnt")
+            ->groupByRaw($dateExpr)
+            ->orderByRaw($dateExpr)
+            ->limit(31)
+            ->get()
+            ->map(fn ($r) => ['date' => (string) $r->day_label, 'count' => (int) $r->cnt])
+            ->values()->all();
 
-        // 9. Evolución Diaria de Productividad
-        $dailyMap = [];
-        foreach ($allInteractions as $interaction) {
-            if (!$interaction->managed_at) continue;
-            $day = $interaction->managed_at->format('Y-m-d');
-            if (!isset($dailyMap[$day])) {
-                $dailyMap[$day] = [
-                    'dia' => Carbon::parse($day)->format('d M'),
-                    'date' => $day,
-                    'gestiones' => 0,
-                    'contactoDirecto' => 0,
-                    'promesas' => 0,
-                ];
-            }
-            $dailyMap[$day]['gestiones']++;
-            if ($interaction->contactResult?->contact_group_id === 1) {
-                $dailyMap[$day]['contactoDirecto']++;
-            }
-        }
+        $monthlyEvolution = (clone $interactionsBase)
+            ->selectRaw("{$monthExpr} AS month_label, COUNT(*) AS cnt")
+            ->groupByRaw($monthExpr)
+            ->orderByRaw($monthExpr)
+            ->limit(12)
+            ->get()
+            ->map(fn ($r) => ['month' => (string) $r->month_label, 'count' => (int) $r->cnt])
+            ->values()->all();
 
-        foreach ($allPromises as $promise) {
-            $day = $promise->created_at ? $promise->created_at->format('Y-m-d') : $promise->promise_date?->format('Y-m-d');
-            if ($day) {
-                if (!isset($dailyMap[$day])) {
-                    $dailyMap[$day] = [
-                        'dia' => Carbon::parse($day)->format('d M'),
-                        'date' => $day,
-                        'gestiones' => 0,
-                        'contactoDirecto' => 0,
-                        'promesas' => 0,
-                    ];
-                }
-                $dailyMap[$day]['promesas']++;
-            }
-        }
+        $hourlyEvolution = (clone $interactionsBase)
+            ->selectRaw("{$hourExpr} AS hr, COUNT(*) AS cnt")
+            ->groupByRaw($hourExpr)
+            ->orderByRaw($hourExpr)
+            ->get()
+            ->map(fn ($r) => ['hour' => str_pad((string) (int) $r->hr, 2, '0', STR_PAD_LEFT).':00', 'count' => (int) $r->cnt])
+            ->values()->all();
 
-        ksort($dailyMap);
-        $dailyEvolution = array_values($dailyMap);
+        // 8. Recaudación mensual (SQL)
+        $payMonthExpr = $driver === 'sqlite' ? "strftime('%Y-%m', pay.payment_date)" : "DATE_FORMAT(pay.payment_date, '%Y-%m')";
+        $monthlyPayments = (clone $paymentsBase)
+            ->selectRaw("{$payMonthExpr} AS month_label, COUNT(*) AS cnt, COALESCE(SUM(pay.amount), 0) AS total_amount")
+            ->groupByRaw($payMonthExpr)
+            ->orderByRaw($payMonthExpr)
+            ->limit(12)
+            ->get()
+            ->map(fn ($r) => [
+                'month' => (string) $r->month_label,
+                'count' => (int) $r->cnt,
+                'amount' => round((float) $r->total_amount, 2),
+            ])->values()->all();
 
-        // 10. Comparativo por Cartera (exclusivo para supervisor/administrador/analista)
+        // 9. Distribución por tipificación (Top 10 por SQL GROUP BY)
+        $typificationDistribution = (clone $interactionsBase)
+            ->leftJoin('contact_results as cr', 'cr.id', '=', 'i.contact_result_id')
+            ->selectRaw("COALESCE(cr.code, 'SIN_COD') AS code, COALESCE(cr.name, i.result_type_raw, 'Sin tipificar') AS label, cr.official_contact_type AS contact_type, cr.weight, COUNT(*) AS cnt")
+            ->groupBy('cr.code', 'cr.name', 'i.result_type_raw', 'cr.official_contact_type', 'cr.weight')
+            ->orderByDesc('cnt')
+            ->limit(10)
+            ->get()
+            ->map(fn ($r) => [
+                'code' => (string) $r->code,
+                'label' => (string) $r->label,
+                'contactType' => $r->contact_type ?? OfficialTypificationCatalog::CONTACT_NONE,
+                'weight' => $r->weight !== null ? (int) $r->weight : null,
+                'count' => (int) $r->cnt,
+            ])->values()->all();
+
+        // 10. Ranking por asesor (únicamente cuando existe advisor_id identificado)
+        $advisorRanking = (clone $interactionsBase)
+            ->whereNotNull('i.advisor_id')
+            ->join('advisors as adv', 'adv.id', '=', 'i.advisor_id')
+            ->leftJoin('contact_results as cr', 'cr.id', '=', 'i.contact_result_id')
+            ->leftJoin('contact_groups as cg', 'cg.id', '=', 'cr.contact_group_id')
+            ->selectRaw("
+                adv.id AS advisor_id,
+                adv.name AS advisor_name,
+                COUNT(*) AS interactions_count,
+                SUM(CASE WHEN cr.official_contact_type = 'CONTACTO EFECTIVO' OR (cr.official_contact_type IS NULL AND cg.code = 'CD') THEN 1 ELSE 0 END) AS effective_count
+            ")
+            ->groupBy('adv.id', 'adv.name')
+            ->orderByDesc('interactions_count')
+            ->limit(10)
+            ->get()
+            ->map(fn ($r) => [
+                'advisorId' => (string) $r->advisor_id,
+                'advisorName' => (string) $r->advisor_name,
+                'interactionsCount' => (int) $r->interactions_count,
+                'effectiveCount' => (int) $r->effective_count,
+                'contactabilityPercent' => (int) $r->interactions_count > 0
+                    ? round(((int) $r->effective_count / (int) $r->interactions_count) * 100, 1)
+                    : 0.0,
+            ])->values()->all();
+
+        // 11. Comparativo real por cartera (solo carteras activas, agregaciones SQL por cartera)
         $portfolioComparison = [];
-        if (!$isAdvisor) {
-            $portfoliosQuery = Portfolio::where('active', true);
+        if (! $isAdvisor) {
+            $portfoliosQuery = DB::table('portfolios')->where('active', true)->orderBy('name');
+            if ($portfolioId) {
+                $portfoliosQuery->where('id', $portfolioId);
+            }
             if (! $includeDemo) {
                 $portfoliosQuery->whereNotIn('code', ['CARTERA_A', 'CARTERA_B', 'CARTERA_C']);
             }
-            $portfolios = $portfoliosQuery->get();
+            $portfolios = $portfoliosQuery->get(['id', 'code', 'name']);
+
+            // Agregación por cartera de cuentas y clientes asignados en UNA sola consulta SQL
+            $accByPortfolio = (clone $assignedAccountsBase)
+                ->selectRaw('ca.portfolio_id, COUNT(DISTINCT ca.client_id) AS clientes, COUNT(DISTINCT ca.id) AS cuentas, COALESCE(SUM(ca.total_debt), 0) AS deuda')
+                ->groupBy('ca.portfolio_id')
+                ->get()
+                ->keyBy('portfolio_id');
+
+            // Agregación por cartera de gestiones en UNA sola consulta SQL
+            $intByPortfolio = (clone $interactionsBase)
+                ->selectRaw('i.portfolio_id, COUNT(*) AS gestiones, COUNT(DISTINCT i.client_id) AS gestionados, SUM(CASE WHEN i.client_id IS NOT NULL THEN 1 ELSE 0 END) AS vinculadas, SUM(CASE WHEN i.client_id IS NULL THEN 1 ELSE 0 END) AS pendientes')
+                ->groupBy('i.portfolio_id')
+                ->get()
+                ->keyBy('portfolio_id');
+
+            // Agregación por cartera de promesas en UNA sola consulta SQL
+            $pdpByPortfolio = (clone $promisesBase)
+                ->selectRaw('pp.portfolio_id, COUNT(*) AS promesas')
+                ->groupBy('pp.portfolio_id')
+                ->get()
+                ->keyBy('portfolio_id');
 
             foreach ($portfolios as $p) {
-                // Clientes asignados en esta cartera
-                $pCustsQuery = Client::whereHas('accounts', fn($q) => $q->where('portfolio_id', $p->id));
-                if (! $includeDemo) {
-                    $pCustsQuery->where('is_demo', false);
-                }
-                if ($periodId) {
-                    $pCustsQuery->whereHas('accounts.assignments', function ($q) use ($periodId, $includeDemo) {
-                        if (! $includeDemo) {
-                            $q->where('is_demo', false);
-                        }
-                        $q->where('assignment_period_id', $periodId);
-                    });
-                }
-                $pCustCount = $pCustsQuery->count();
+                $accRow = $accByPortfolio[$p->id] ?? null;
+                $intRow = $intByPortfolio[$p->id] ?? null;
+                $pdpRow = $pdpByPortfolio[$p->id] ?? null;
 
-                // Cuentas en esta cartera
-                $pAccountsQuery = ClientAccount::where('portfolio_id', $p->id);
-                if (! $includeDemo) {
-                    $pAccountsQuery->where('is_demo', false);
-                }
-                if ($periodId) {
-                    $pAccountsQuery->whereHas('assignments', function ($q) use ($periodId, $includeDemo) {
-                        if (! $includeDemo) {
-                            $q->where('is_demo', false);
-                        }
-                        $q->where('assignment_period_id', $periodId);
-                    });
-                }
-                $pAccountsCount = $pAccountsQuery->count();
-
-                // Gestiones en esta cartera
-                $pInts = Interaction::where('portfolio_id', $p->id)->where('is_valid', true);
-                if (! $includeDemo) {
-                    $pInts->where('is_demo', false);
-                }
-                if ($period) {
-                    $pInts->whereBetween('managed_at', [
-                        Carbon::parse($period->start_date)->startOfDay(),
-                        Carbon::parse($period->end_date)->endOfDay(),
-                    ]);
-                }
-                $pTotalInts = (clone $pInts)->count();
-                $pLinkedCount = (clone $pInts)->whereNotNull('client_id')->count();
-                $pUnlinkedCount = (clone $pInts)->whereNull('client_id')->count();
-                $pManagedClientsCount = (clone $pInts)->whereNotNull('client_id')->distinct('client_id')->count('client_id');
-
-                $pPromQuery = PaymentPromise::where('portfolio_id', $p->id);
-                if (! $includeDemo) {
-                    $pPromQuery->where('is_demo', false);
-                }
-                if ($period) {
-                    $pPromQuery->whereBetween('promise_date', [$period->start_date, $period->end_date]);
-                }
-                $pPromCount = $pPromQuery->count();
-
-                $pCov = $pCustCount > 0 ? round(($pManagedClientsCount / $pCustCount) * 100, 1) : 0.0;
-                $estado = $pCustCount > 0
-                    ? ($pUnlinkedCount === 0 ? 'VALIDADO' : 'PRELIMINAR')
-                    : 'SIN_ASIGNACION';
+                $pCustCount = (int) ($accRow->clientes ?? 0);
+                $pAccCount = (int) ($accRow->cuentas ?? 0);
+                $pDebt = round((float) ($accRow->deuda ?? 0), 2);
+                $pInts = (int) ($intRow->gestiones ?? 0);
+                $pManaged = (int) ($intRow->gestionados ?? 0);
+                $pLinked = (int) ($intRow->vinculadas ?? 0);
+                $pPending = (int) ($intRow->pendientes ?? 0);
+                $pProm = (int) ($pdpRow->promesas ?? 0);
+                $pCov = $pCustCount > 0 ? round((min($pManaged, $pCustCount) / $pCustCount) * 100, 1) : 0.0;
 
                 $portfolioComparison[] = [
-                    'id' => $p->id,
-                    'name' => str_replace('CART-', '', $p->code),
-                    'fullName' => $p->name,
+                    'id' => (string) $p->id,
+                    'name' => (string) $p->name,
+                    'fullName' => (string) $p->name,
                     'asignados' => $pCustCount,
                     'clientes' => $pCustCount,
-                    'cuentas' => $pAccountsCount,
-                    'asignaciones' => $pAccountsCount,
-                    'gestiones' => $pTotalInts,
-                    'totalGestiones' => $pTotalInts,
-                    'gestionados' => $pManagedClientsCount,
-                    'vinculadas' => $pLinkedCount,
-                    'pendientes' => $pUnlinkedCount,
-                    'promesas' => $pPromCount,
+                    'cuentas' => $pAccCount,
+                    'asignaciones' => $pAccCount,
+                    'deuda' => $pDebt,
+                    'gestiones' => $pInts,
+                    'totalGestiones' => $pInts,
+                    'gestionados' => $pManaged,
+                    'vinculadas' => $pLinked,
+                    'pendientes' => $pPending,
+                    'promesas' => $pProm,
                     'cobertura' => $pCov,
-                    'estado' => $estado,
+                    'estado' => $pCustCount > 0 ? ($pPending === 0 ? 'VALIDADO' : 'PRELIMINAR') : 'SIN_ASIGNACION',
                 ];
             }
         }
 
-        // Indicadores de Integridad de Asignación y Vinculación
-        $unlinkedCount = (clone $interactionsQuery)->whereNull('client_id')->count();
-        $linkedCount = (clone $interactionsQuery)->whereNotNull('client_id')->count();
-        $isAssignmentDefinitive = ($totalAssignedCustomers > 0 && $unlinkedCount === 0);
-
         return response()->json([
             'data' => [
+                'selectedPeriod' => $period?->code ?? 'todos',
+                'periodNotFound' => false,
+                'availablePeriods' => $availablePeriods,
+                'totalRegisteredClients' => $totalRegisteredClients,
                 'totalAssignedCustomers' => $totalAssignedCustomers,
                 'totalAssignedAccounts' => $totalAssignedAccounts,
                 'totalDebtAssigned' => $totalDebtAssigned,
@@ -437,35 +493,107 @@ class DashboardController extends Controller
                 'coveragePercent' => $coveragePercent,
                 'intensity' => $intensity,
                 'contactabilityPercent' => $contactabilityPercent,
-                'cdCount' => $cdCount,
-                'ciCount' => $ciCount,
-                'ilCount' => $ilCount,
-                'ncCount' => $ncCount,
-                'cdPercent' => $cdPercent,
-                'ciPercent' => $ciPercent,
-                'ilPercent' => $ilPercent,
-                'ncPercent' => $ncPercent,
+                'contactabilityFormula' => 'CONTACTO EFECTIVO / TOTAL GESTIONES * 100',
+                'effectiveContactCount' => $effectiveCount,
+                'nonEffectiveContactCount' => $nonEffectiveCount,
+                'noContactCount' => $noContactCount,
+                'effectiveContactPercent' => $effectivePercent,
+                'nonEffectiveContactPercent' => $nonEffectivePercent,
+                'noContactPercent' => $noContactPercent,
+                // Alias de compatibilidad heredados
+                'cdCount' => $effectiveCount,
+                'ciCount' => $nonEffectiveCount,
+                'ilCount' => (int) ($intAgg->legacy_il_count ?? 0),
+                'ncCount' => $noContactCount,
+                'cdPercent' => $effectivePercent,
+                'ciPercent' => $nonEffectivePercent,
+                'ilPercent' => 0.0,
+                'ncPercent' => $noContactPercent,
                 'pdpCount' => $pdpCount,
                 'pdpTotalAmount' => $pdpTotalAmount,
                 'pdpCompliedCount' => $pdpCompliedCount,
                 'pdpCompliedAmount' => $pdpCompliedAmount,
                 'pdpComplianceRate' => $pdpComplianceRate,
+                'promiseStatusDistribution' => $promiseStatusDistribution,
+                'paymentsCount' => $paymentsCount,
                 'customersWithPayment' => $customersWithPayment,
                 'totalPaidAmount' => $totalPaidAmount,
                 'reconciledPaymentsCount' => $reconciledCount,
                 'reconciledPaymentsAmount' => $reconciledAmount,
                 'hourlyEvolution' => $hourlyEvolution,
                 'dailyEvolution' => $dailyEvolution,
+                'monthlyEvolution' => $monthlyEvolution,
+                'monthlyPayments' => $monthlyPayments,
+                'typificationDistribution' => $typificationDistribution,
+                'advisorRanking' => $advisorRanking,
                 'portfolioComparison' => $portfolioComparison,
                 'metadata' => [
-                    'isAssignmentDefinitive' => $isAssignmentDefinitive,
+                    'isAssignmentDefinitive' => ($totalAssignedCustomers > 0 && $unlinkedCount === 0),
                     'unlinkedInteractionsCount' => $unlinkedCount,
                     'linkedInteractionsCount' => $linkedCount,
                     'preliminaryNotice' => $unlinkedCount > 0
-                        ? "Existen {$unlinkedCount} gestiones sin vincular a asignaciones. Cobertura calculada de forma preliminar sobre titulares identificados."
+                        ? "Existen {$unlinkedCount} gestiones sin vincular a clientes registrados."
                         : null,
                 ],
             ],
         ]);
+    }
+
+    protected function emptyDashboardPayload(string $selectedPeriod, bool $periodNotFound, array $availablePeriods): array
+    {
+        return [
+            'selectedPeriod' => $selectedPeriod,
+            'periodNotFound' => $periodNotFound,
+            'availablePeriods' => $availablePeriods,
+            'totalRegisteredClients' => 0,
+            'totalAssignedCustomers' => 0,
+            'totalAssignedAccounts' => 0,
+            'totalDebtAssigned' => 0,
+            'managedCustomers' => 0,
+            'unmanagedCustomers' => 0,
+            'totalInteractions' => 0,
+            'coveragePercent' => 0.0,
+            'intensity' => 0.0,
+            'contactabilityPercent' => 0.0,
+            'contactabilityFormula' => 'CONTACTO EFECTIVO / TOTAL GESTIONES * 100',
+            'effectiveContactCount' => 0,
+            'nonEffectiveContactCount' => 0,
+            'noContactCount' => 0,
+            'effectiveContactPercent' => 0.0,
+            'nonEffectiveContactPercent' => 0.0,
+            'noContactPercent' => 0.0,
+            'cdCount' => 0,
+            'ciCount' => 0,
+            'ilCount' => 0,
+            'ncCount' => 0,
+            'cdPercent' => 0.0,
+            'ciPercent' => 0.0,
+            'ilPercent' => 0.0,
+            'ncPercent' => 0.0,
+            'pdpCount' => 0,
+            'pdpTotalAmount' => 0,
+            'pdpCompliedCount' => 0,
+            'pdpCompliedAmount' => 0,
+            'pdpComplianceRate' => 0.0,
+            'promiseStatusDistribution' => [],
+            'paymentsCount' => 0,
+            'customersWithPayment' => 0,
+            'totalPaidAmount' => 0,
+            'reconciledPaymentsCount' => 0,
+            'reconciledPaymentsAmount' => 0,
+            'hourlyEvolution' => [],
+            'dailyEvolution' => [],
+            'monthlyEvolution' => [],
+            'monthlyPayments' => [],
+            'typificationDistribution' => [],
+            'advisorRanking' => [],
+            'portfolioComparison' => [],
+            'metadata' => [
+                'isAssignmentDefinitive' => false,
+                'unlinkedInteractionsCount' => 0,
+                'linkedInteractionsCount' => 0,
+                'preliminaryNotice' => "El período solicitado ({$selectedPeriod}) no existe en asignaciones.",
+            ],
+        ];
     }
 }
