@@ -137,6 +137,19 @@ class AlertController extends Controller
         ]);
     }
 
+    public function evaluate(Request $request): JsonResponse
+    {
+        $generated = $this->alertService->refreshOperationalAlerts();
+
+        return response()->json([
+            'message' => 'Alertas operativas evaluadas correctamente.',
+            'data' => [
+                'evaluatedTypes' => count($generated),
+                'countsByCode' => $generated,
+            ],
+        ]);
+    }
+
     public function summary(Request $request): JsonResponse
     {
         $user = $request->user();

@@ -32,6 +32,8 @@ class Payment extends Model
         'advisor_name_raw',
         'reconciliation_status',
         'reconciled',
+        'source_system',
+        'simulation_key',
         'is_demo',
     ];
 

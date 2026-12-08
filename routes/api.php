@@ -98,6 +98,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Alertas operativas
     Route::get('/alerts', [AlertController::class, 'index']);
+    Route::post('/alerts/evaluate', [AlertController::class, 'evaluate']);
     Route::get('/alerts/summary', [AlertController::class, 'summary']);
     Route::get('/alerts/{id}', [AlertController::class, 'show']);
     Route::post('/alerts/{id}/ack', [AlertController::class, 'acknowledge']);
