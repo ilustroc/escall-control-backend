@@ -181,6 +181,8 @@ class AdvisorPerformanceController extends Controller
                 $portfolioName = (string) ($portfolioByAdv[$adv->id] ?? 'Operación general');
             }
 
+            $productivityScore = min(100, round(($coveragePercent * 0.4) + ($contactability * 0.4) + (min($pdpCount, 20) * 1.0), 1));
+
             $rows[] = [
                 'advisor' => [
                     'id' => (string) $adv->id,
@@ -196,6 +198,7 @@ class AdvisorPerformanceController extends Controller
                 'totalInteractions' => $totalInteractions,
                 'intensity' => $intensity,
                 'coveragePercent' => $coveragePercent,
+                'productivityScore' => $productivityScore,
                 'cd' => $cd,
                 'ci' => $ci,
                 'il' => $il,
@@ -212,8 +215,45 @@ class AdvisorPerformanceController extends Controller
 
         usort($rows, fn ($a, $b) => $b['totalInteractions'] <=> $a['totalInteractions']);
 
+        // 6. Gestiones sin atribución de asesor (advisor_id IS NULL) — categoría separada
+        $unattributed = null;
+        if (! $isAdvisor) {
+            $unattrQuery = DB::table('interactions as i')
+                ->leftJoin('contact_results as cr', 'cr.id', '=', 'i.contact_result_id')
+                ->leftJoin('contact_groups as cg', 'cg.id', '=', 'cr.contact_group_id')
+                ->whereNull('i.advisor_id')
+                ->where('i.is_valid', true);
+            if (! $includeDemo) {
+                $unattrQuery->where('i.is_demo', false);
+            }
+            if ($from = $request->query('from')) {
+                $unattrQuery->where('i.managed_at', '>=', $from . ' 00:00:00');
+            }
+            if ($to = $request->query('to')) {
+                $unattrQuery->where('i.managed_at', '<=', $to . ' 23:59:59');
+            }
+
+            $uAgg = $unattrQuery
+                ->selectRaw("
+                    COUNT(*) AS total_interactions,
+                    COUNT(DISTINCT i.client_id) AS managed_clients,
+                    SUM(CASE WHEN cr.official_contact_type = 'CONTACTO EFECTIVO' OR (cr.official_contact_type IS NULL AND cg.code = 'CD') THEN 1 ELSE 0 END) AS effective_cnt
+                ")
+                ->first();
+
+            $uTotal = (int) ($uAgg->total_interactions ?? 0);
+            $uEff = (int) ($uAgg->effective_cnt ?? 0);
+            $unattributed = [
+                'totalInteractions' => $uTotal,
+                'managedClients' => (int) ($uAgg->managed_clients ?? 0),
+                'effectiveContacts' => $uEff,
+                'contactabilityPercent' => $uTotal > 0 ? round(($uEff / $uTotal) * 100, 1) : 0.0,
+            ];
+        }
+
         return response()->json([
             'data' => $rows,
+            'unattributed' => $unattributed,
         ]);
     }
 }

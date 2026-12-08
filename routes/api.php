@@ -134,6 +134,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/users', [AdminUserController::class, 'store']);
         Route::put('/users/{id}', [AdminUserController::class, 'update']);
         Route::patch('/users/{id}/toggle-status', [AdminUserController::class, 'toggleStatus']);
+        Route::post('/users/{id}/reset-password', [AdminUserController::class, 'resetPassword']);
+        Route::get('/users/{id}/activity', [AdminUserController::class, 'activity']);
+        Route::post('/advisors', [AdminUserController::class, 'storeAdvisor']);
 
         Route::get('/parameters', [AdminParameterController::class, 'index']);
         Route::put('/parameters/{id}', [AdminParameterController::class, 'update']);

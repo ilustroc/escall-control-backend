@@ -24,25 +24,29 @@ class AlertService
         $generated = [];
 
         // 1. Clientes asignados sin gestión en el periodo activo
-        $latestPeriodId = DB::table('assignment_periods')
+        $latestPeriod = DB::table('assignment_periods')
             ->where('is_active', true)
             ->orderByDesc('code')
-            ->value('id');
+            ->first(['id', 'code', 'start_date', 'end_date']);
 
-        if ($latestPeriodId) {
+        if ($latestPeriod) {
+            $periodStart = Carbon::parse($latestPeriod->start_date)->startOfDay()->toDateTimeString();
+            $periodEnd = Carbon::parse($latestPeriod->end_date)->endOfDay()->toDateTimeString();
+
             $unmanagedClients = (int) DB::table('assignments as asg')
                 ->join('client_accounts as ca', 'ca.id', '=', 'asg.client_account_id')
                 ->join('clients as c', 'c.id', '=', 'ca.client_id')
-                ->where('asg.assignment_period_id', $latestPeriodId)
+                ->where('asg.assignment_period_id', $latestPeriod->id)
                 ->where('asg.is_demo', false)
                 ->where('ca.is_demo', false)
                 ->where('c.is_demo', false)
-                ->whereNotExists(function ($sub) {
+                ->whereNotExists(function ($sub) use ($periodStart, $periodEnd) {
                     $sub->select(DB::raw(1))
                         ->from('interactions as i')
                         ->whereColumn('i.client_id', 'c.id')
                         ->where('i.is_demo', false)
-                        ->where('i.is_valid', true);
+                        ->where('i.is_valid', true)
+                        ->whereBetween('i.managed_at', [$periodStart, $periodEnd]);
                 })
                 ->selectRaw('COUNT(DISTINCT c.id) AS cnt')
                 ->value('cnt');
@@ -51,8 +55,8 @@ class AlertService
                 $this->upsertAlert(
                     code: 'CLIENTS_UNMANAGED_ACTIVE',
                     advisorId: null,
-                    title: 'Clientes asignados sin gestión registrada',
-                    description: "Existen {$unmanagedClients} titular(es) asignados en el periodo activo sin ninguna gestión registrada.",
+                    title: "Clientes sin gestión en el periodo {$latestPeriod->code}",
+                    description: "Existen {$unmanagedClients} titular(es) asignados en el periodo {$latestPeriod->code} sin gestión registrada dentro del mes.",
                     severity: $unmanagedClients > 1000 ? OperationalAlert::SEVERITY_DANGER : OperationalAlert::SEVERITY_WARNING,
                     category: 'cobertura',
                     count: $unmanagedClients,

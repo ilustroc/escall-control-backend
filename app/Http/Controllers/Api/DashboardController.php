@@ -367,11 +367,11 @@ class DashboardController extends Controller
                 'amount' => round((float) $r->total_amount, 2),
             ])->values()->all();
 
-        // 9. Distribución por tipificación (Top 10 por SQL GROUP BY)
+        // 9. Distribución por tipificación (agrupada estrictamente por código oficial sin duplicados)
         $typificationDistribution = (clone $interactionsBase)
             ->leftJoin('contact_results as cr', 'cr.id', '=', 'i.contact_result_id')
-            ->selectRaw("COALESCE(cr.code, 'SIN_COD') AS code, COALESCE(cr.name, i.result_type_raw, 'Sin tipificar') AS label, cr.official_contact_type AS contact_type, cr.weight, COUNT(*) AS cnt")
-            ->groupBy('cr.code', 'cr.name', 'i.result_type_raw', 'cr.official_contact_type', 'cr.weight')
+            ->selectRaw("COALESCE(cr.code, 'SIN_COD') AS code, COALESCE(cr.name, 'Sin tipificar') AS label, cr.official_contact_type AS contact_type, cr.weight, COUNT(*) AS cnt")
+            ->groupBy('cr.code', 'cr.name', 'cr.official_contact_type', 'cr.weight')
             ->orderByDesc('cnt')
             ->limit(10)
             ->get()
